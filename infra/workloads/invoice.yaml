@@ -29,7 +29,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: invoice
-          image: cloudshift.local/invoice:v1
+          image: cloudshift.local/invoice:v2
           imagePullPolicy: Never
           securityContext:
             allowPrivilegeEscalation: false

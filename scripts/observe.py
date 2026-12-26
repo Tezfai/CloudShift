@@ -1,0 +1,232 @@
+"""Install and verify the local observability stack on a CloudShift kind cluster."""
+
+import argparse
+import ipaddress
+import json
+import re
+import subprocess
+import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+
+import httpx2
+from pydantic import BaseModel, FiniteFloat, HttpUrl
+from scripts import cluster
+from scripts.cluster import kubectl, kubectl_command, run
+
+from cloudshift.evidence import Identity, collect
+from cloudshift.prometheus import PrometheusSettings, query
+
+NAMESPACE = "finops-observe"
+
+
+class Traffic(BaseModel):
+    completed: int
+    elapsed: FiniteFloat
+    end: FiniteFloat
+
+
+def identity(name: str) -> Identity:
+    deployment = json.loads(
+        kubectl(name, "-n", cluster.NAMESPACE, "get", "deployment/invoice", "-o", "json")
+    )
+    pods = json.loads(
+        kubectl(
+            name,
+            "-n",
+            cluster.NAMESPACE,
+            "get",
+            "pods",
+            "-l",
+            "app.kubernetes.io/name=invoice",
+            "-o",
+            "json",
+        )
+    )["items"]
+    if len(pods) != 1 or deployment["spec"]["replicas"] != 1:
+        raise RuntimeError("Observation requires exactly one invoice replica")
+    pod = pods[0]
+    (status,) = pod["status"]["containerStatuses"]
+    if not status["ready"] or pod["metadata"].get("deletionTimestamp"):
+        raise RuntimeError("Invoice pod is unavailable")
+    return Identity(
+        workload_uid=deployment["metadata"]["uid"],
+        manifest_resource_version=deployment["metadata"]["resourceVersion"],
+        pod=pod["metadata"]["name"],
+        pod_uid=pod["metadata"]["uid"],
+        image_id=status["imageID"],
+        restarts=status["restartCount"],
+    )
+
+
+def drive(name: str) -> Traffic:
+    job = kubectl(name, "create", "-f", "infra/workloads/traffic.yaml", "-o", "name")
+    kubectl(
+        name, "-n", cluster.NAMESPACE, "wait", "--for=condition=complete", job, "--timeout=110s"
+    )
+    return Traffic.model_validate_json(kubectl(name, "-n", cluster.NAMESPACE, "logs", job))
+
+
+def observe(name: str, client: httpx2.Client) -> None:
+    for _ in range(20):
+        targets = query(client, 'up{job=~"invoice|kubelet|kube-state-metrics"}', time.time())
+        if len(targets) == 3 and all(t.value and t.value[1] == 1 for t in targets):
+            break
+        time.sleep(2)
+    else:
+        raise RuntimeError("Expected three healthy Prometheus targets")
+
+    before = identity(name)
+    print("Collecting one minute of invoice traffic...", flush=True)
+    load = drive(name)
+    report = collect(client, before, load.end)
+    if identity(name) != before:
+        report.issues.append("workload_changed")
+    if load.completed != 480 or not 59 <= load.elapsed <= 62:
+        report.issues.append("unexpected_load")
+
+    directory = cluster.ROOT / ".local" / "observations"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}-{int(load.end)}.json"
+    data = {
+        "cluster": name,
+        "traffic": load.model_dump(),
+        "usable": report.usable,
+        **report.model_dump(mode="json"),
+    }
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(data, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+    print(f"Evidence: {path.relative_to(cluster.ROOT)}")
+    if not report.usable:
+        raise SystemExit(f"Unusable observation: {', '.join(report.issues)}")
+    for key, measurement in report.measurements.items():
+        print(f"{key:24} {measurement.value!s:24} {measurement.unit}")
+
+
+def install(name: str, temp: Path) -> None:
+    worker = f"{name}-worker"
+    address = ipaddress.IPv4Address(
+        kubectl(
+            name,
+            "get",
+            "node",
+            worker,
+            "-o",
+            'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}',
+        )
+    )
+    # Trust only this fresh worker's public certificate. Never copy its private key.
+    cert = run("docker", "exec", worker, "cat", "/var/lib/kubelet/pki/kubelet.crt")
+    if not cert.startswith("-----BEGIN CERTIFICATE-----") or "PRIVATE KEY" in cert:
+        raise RuntimeError("Expected a public kubelet certificate")
+    certificate = temp / "worker.crt"
+    certificate.write_text(cert + "\n", encoding="ascii", newline="\n")
+    manifests = run(
+        "helm",
+        "template",
+        "cloudshift",
+        "infra/helm/observability",
+        "--set-string",
+        f"worker={worker}",
+        "--set-string",
+        f"address={address}",
+        "--set-file",
+        f"certificate={certificate.as_posix()}",
+    )
+    kubectl(name, "apply", "--validate=strict", "-f", "-", stdin=manifests)
+    for component in ("prometheus", "kube-state-metrics"):
+        kubectl(
+            name, "-n", NAMESPACE, "rollout", "status", f"deployment/{component}", "--timeout=120s"
+        )
+
+
+@contextmanager
+def forward(name: str) -> Iterator[str]:
+    cmd = kubectl_command(
+        name,
+        "-n",
+        NAMESPACE,
+        "port-forward",
+        "--address=127.0.0.1",
+        "--pod-running-timeout=30s",
+        "service/prometheus",
+        ":9090",
+    )
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, encoding="utf-8") as process:
+        try:
+            assert process.stdout is not None
+            match = re.match(
+                r"Forwarding from 127\.0\.0\.1:(\d+) -> 9090", process.stdout.readline()
+            )
+            if not match:
+                raise RuntimeError("Prometheus loopback port forwarding failed")
+            yield f"http://127.0.0.1:{match[1]}"
+        finally:
+            process.terminate()
+
+
+@contextmanager
+def managed_cluster(disposable: bool) -> Iterator[str]:
+    """A smoke run may tear down only the cluster it successfully created."""
+    if not disposable:
+        cluster.preflight()
+        name = cluster.active_cluster()
+        run("kind", "export", "kubeconfig", "--name", name)
+        yield name
+        return
+    name = cluster.execute("up")
+    try:
+        yield name
+    finally:
+        cluster.remove(name)
+        if cluster.OWNER.exists() and cluster.active_cluster() == name:
+            cluster.OWNER.unlink()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["install", "forward", "collect", "smoke"])
+    parser.add_argument(
+        "--configured", action="store_true", help="Use PROMETHEUS_URL for collection"
+    )
+    args = parser.parse_args()
+    if args.configured and args.action != "collect":
+        parser.error("--configured is only supported with collect")
+    with tempfile.TemporaryDirectory(prefix="cloudshift-observe-") as temp:
+        cluster.configure_tools(temp)
+        with managed_cluster(args.action == "smoke") as name:
+            if args.action in ("install", "smoke"):
+                install(name, Path(temp))
+            if args.action == "forward":
+                subprocess.run(
+                    kubectl_command(
+                        name,
+                        "-n",
+                        NAMESPACE,
+                        "port-forward",
+                        "--address=127.0.0.1",
+                        "service/prometheus",
+                        "9090:9090",
+                    ),
+                    check=True,
+                )
+            if args.action in ("collect", "smoke"):
+                endpoint = (
+                    nullcontext(str(PrometheusSettings().prometheus_url))
+                    if args.configured
+                    else forward(name)
+                )
+                with (
+                    endpoint as url,
+                    httpx2.Client(
+                        base_url=str(HttpUrl(url)), trust_env=False, timeout=6.0
+                    ) as client,
+                ):
+                    observe(name, client)
+
+
+if __name__ == "__main__":
+    main()

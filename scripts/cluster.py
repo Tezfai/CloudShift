@@ -16,7 +16,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / ".local" / "kind"
 OWNER = STATE / "active"
-IMAGE = "cloudshift.local/invoice:v1"
+IMAGE = "cloudshift.local/invoice:v2"
 NAMESPACE = "finops-bench"
 EXPECTED = {
     "lines": 4096,
@@ -26,9 +26,15 @@ EXPECTED = {
 }
 
 
-def run(*args: str, timeout: int = 120) -> str:
+def run(*args: str, timeout: int = 120, stdin: str | None = None) -> str:
     result = subprocess.run(
-        args, cwd=ROOT, check=True, stdout=subprocess.PIPE, encoding="utf-8", timeout=timeout
+        args,
+        cwd=ROOT,
+        check=True,
+        stdout=subprocess.PIPE,
+        encoding="utf-8",
+        timeout=timeout,
+        input=stdin,
     )
     return result.stdout.strip()
 
@@ -58,16 +64,19 @@ def preflight() -> dict[str, str | int]:
     }
 
 
-def kubectl(name: str, *args: str) -> str:
-    return run(
+def kubectl_command(name: str, *args: str) -> list[str]:
+    return [
         "kubectl",
         "--kubeconfig",
         os.environ["KUBECONFIG"],
         "--context",
         f"kind-{name}",
         *args,
-        timeout=160,
-    )
+    ]
+
+
+def kubectl(name: str, *args: str, stdin: str | None = None) -> str:
+    return run(*kubectl_command(name, *args), timeout=160, stdin=stdin)
 
 
 def create(name: str) -> None:
@@ -76,7 +85,6 @@ def create(name: str) -> None:
         "build",
         "--load",
         "--provenance=false",
-        "--network=none",
         "-t",
         IMAGE,
         "benchmarks/workloads/invoice",
@@ -209,13 +217,14 @@ def active_cluster() -> str:
     return name
 
 
-def execute(action: str) -> None:
+def execute(action: str) -> str:
     host = preflight()
     STATE.mkdir(parents=True, exist_ok=True)
     if action == "down":
-        remove(active_cluster())
+        name = active_cluster()
+        remove(name)
         OWNER.unlink()
-        return
+        return name
     if action == "check":
         name = active_cluster()
         run("kind", "export", "kubeconfig", "--name", name)
@@ -242,16 +251,21 @@ def execute(action: str) -> None:
     output = json.dumps(report, indent=2)
     (STATE / f"{name}-{action}.json").write_text(output + "\n", encoding="utf-8")
     print(output)
+    return name
+
+
+def configure_tools(temp: str) -> None:
+    os.environ["PATH"] = str(ROOT / ".local" / "bin") + os.pathsep + os.environ["PATH"]
+    os.environ["KIND_EXPERIMENTAL_PROVIDER"] = "docker"
+    os.environ["KUBECONFIG"] = str(Path(temp) / "kubeconfig")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("smoke", "up", "check", "down"))
     args = parser.parse_args()
-    os.environ["PATH"] = str(ROOT / ".local" / "bin") + os.pathsep + os.environ["PATH"]
-    os.environ["KIND_EXPERIMENTAL_PROVIDER"] = "docker"
     with tempfile.TemporaryDirectory(prefix="cloudshift-") as temp:
-        os.environ["KUBECONFIG"] = str(Path(temp) / "kubeconfig")
+        configure_tools(temp)
         execute(args.action)
 
 

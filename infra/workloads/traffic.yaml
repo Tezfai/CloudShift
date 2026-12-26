@@ -1,0 +1,51 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: invoice-traffic-
+  namespace: finops-bench
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 100
+  ttlSecondsAfterFinished: 120
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      nodeSelector:
+        cloudshift.dev/pool: benchmark
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: traffic
+          image: cloudshift.local/invoice:v2
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 25m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          command:
+            - python
+            - -IBu
+            - -c
+            - |
+              import http.client
+              import json
+              import time
+
+              start = time.monotonic()
+              for i in range(480):
+                  time.sleep(max(0, start + i / 8 - time.monotonic()))
+                  conn = http.client.HTTPConnection("invoice", timeout=3)
+                  conn.request("GET", "/invoice")
+                  response = conn.getresponse()
+                  if response.status != 200 or json.load(response)["total_cents"] != 86401085:
+                      raise SystemExit("Unexpected invoice response")
+                  conn.close()
+              print(json.dumps({"completed": i + 1, "elapsed": time.monotonic() - start,
+                                "end": time.time()}))

@@ -5,6 +5,7 @@ description = "Evidence-driven Kubernetes resource change planning"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.120,<1",
+    "httpx2>=2,<3",
     "psycopg[binary]>=3.2,<4",
     "pydantic>=2.11,<3",
     "pydantic-settings>=2.10,<3",
@@ -13,8 +14,8 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "httpx2>=2,<3",
     "mypy>=1.16,<3",
+    "prometheus-client==0.27.0",
     "pytest>=9,<10",
     "ruff>=0.13,<1",
 ]

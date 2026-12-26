@@ -1,0 +1,5 @@
+apiVersion: v2
+name: cloudshift-observability
+description: Local Prometheus and namespace-scoped kube-state-metrics for the invoice fixture
+type: application
+version: 0.1.0

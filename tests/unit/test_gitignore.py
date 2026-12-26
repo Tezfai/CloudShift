@@ -6,12 +6,26 @@ from pathlib import Path
 
 def test_repository_exclusions() -> None:
     private = {
+        "ARCHITECTURE_GUIDE.md",
+        "TECH_STACK.md",
+        "PROJECT_INITIALIZATION.md",
+        "AGENTS.md",
+        "JOURNAL.md",
+        "ROADMAP.md",
+        "DECISIONS.md",
+        "INTEGRATIONS.md",
+        "notes.md",
+        "docs/TECH_STACK.md",
         ".env",
         ".env.local",
         "apps/web/.env.production",
         ".local/bin/kind.exe",
         ".local/kind/active",
         ".local/metrics/window.json",
+        ".local/observations/run.json",
+        "benchmarks/observations/run.json",
+        "infra/prometheus/data/wal/000001",
+        "worker.prometheus-snapshot.json",
         ".kube/config",
         "infra/kind/ci.kubeconfig.yaml",
         "infra/dev_kubeconfig",
@@ -30,6 +44,9 @@ def test_repository_exclusions() -> None:
         "infra/cloud.tfplan",
     }
     public = {
+        "README.md",
+        "ARCHITECTURE.md",
+        "BENCHMARK.md",
         ".env.example",
         ".gitignore",
         "uv.lock",
@@ -39,6 +56,8 @@ def test_repository_exclusions() -> None:
         "infra/workloads/invoice.yaml",
         "infra/kind/cluster.yaml",
         "infra/prometheus/values.yaml",
+        "infra/helm/observability/values.yaml",
+        "benchmarks/workloads/invoice/requirements.txt",
         "infra/.terraform.lock.hcl",
     }
     paths = subprocess.check_output(
@@ -47,3 +66,12 @@ def test_repository_exclusions() -> None:
         text=True,
     )
     assert set(paths.splitlines()) == private
+
+
+def test_no_ignored_files_in_index() -> None:
+    tracked = subprocess.check_output(
+        ["git", "ls-files", "--cached", "--ignored", "--exclude-from=.gitignore"],
+        cwd=Path(__file__).resolve().parents[2],
+        text=True,
+    )
+    assert not tracked, f"Files tracked despite repository exclusions: {tracked}"

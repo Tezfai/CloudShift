@@ -1,7 +1,42 @@
 """Isolated synthetic invoice workload. One request always processes the same batch."""
 
 import json
+import logging
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from time import perf_counter
+
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    CollectorRegistry,
+    Counter,
+    Histogram,
+    generate_latest,
+)
+
+REGISTRY = CollectorRegistry()
+REQUESTS = Counter("http_requests_total", "Completed invoice requests", registry=REGISTRY)
+ERRORS = Counter("http_request_errors_total", "Invoice handler failures", registry=REGISTRY)
+DURATION = Histogram(
+    "http_request_duration_seconds",
+    "Invoice processing and serialization time",
+    buckets=(
+        0.00025,
+        0.0005,
+        0.00075,
+        0.001,
+        0.0015,
+        0.002,
+        0.003,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        1,
+    ),
+    registry=REGISTRY,
+)
 
 
 def calculate_invoice(lines: int = 4096) -> dict[str, int]:
@@ -22,19 +57,37 @@ def calculate_invoice(lines: int = 4096) -> dict[str, int]:
     }
 
 
+def invoice_response() -> tuple[int, bytes]:
+    start = perf_counter()
+    try:
+        return 200, json.dumps(calculate_invoice()).encode()
+    except Exception as exc:
+        ERRORS.inc()
+        logging.error("Invoice request failed (%s)", type(exc).__name__)
+        return 500, b'{"error":"invoice unavailable"}'
+    finally:
+        DURATION.observe(perf_counter() - start)
+        REQUESTS.inc()
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 3
 
     def do_GET(self) -> None:
+        status = 200
+        content_type = "application/json"
         if self.path == "/healthz":
             body = b'{"status":"ok"}'
+        elif self.path == "/metrics":
+            body = generate_latest(REGISTRY)
+            content_type = CONTENT_TYPE_LATEST
         elif self.path == "/invoice":
-            body = json.dumps(calculate_invoice()).encode()
+            status, body = invoice_response()
         else:
             self.send_error(404)
             return
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

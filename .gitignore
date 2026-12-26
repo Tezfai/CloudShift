@@ -63,6 +63,11 @@ kubeconfig-*
 /artifacts/
 /tmp/
 /prometheus-data/
+/prometheus/
+/infra/prometheus/data/
+/benchmarks/observations/
+*.prom
+*.prometheus-snapshot.json
 /grafana-data/
 *.pid
 *.tsdb
