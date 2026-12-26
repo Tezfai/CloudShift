@@ -4,7 +4,7 @@
 
 CloudShift is a Kubernetes FinOps project. It measures how much CPU and memory a workload uses relative to what it requests, alongside throughput, errors and latency. The goal is to help teams evaluate resource changes before rollout.
 
-Run a synthetic invoice service on local Kubernetes, generate traffic and compare an OpenCost allocation with an independent estimate based on resource requests. The API also supports PostgreSQL health checks. Recommendations and change execution are future work.
+Run a synthetic invoice service on local Kubernetes, collect Deployment inventory in PostgreSQL and compare an OpenCost allocation with an estimate based on resource requests. Recommendations and change execution are future work.
 
 [Architecture overview](ARCHITECTURE.md) · [Sample results](BENCHMARK.md) · [CI workflow](.github/workflows/ci.yml)
 
@@ -58,6 +58,36 @@ Open [GET /v1/costs/invoice](http://127.0.0.1:8000/v1/costs/invoice). The respon
 
 Stop the server with Ctrl+C. Run `uv run --locked python -m scripts.cost collect` to save a snapshot, then `python scripts/cluster.py down` to remove the cluster. For a separately launched API, configure both `OPENCOST_URL` and `PROMETHEUS_URL` to reach the same local fixture. The built-in commands handle forwarding automatically.
 
+## Inspect Deployment inventory
+
+With Docker Compose and the [local Kubernetes prerequisites](#measure-a-workload), run the inventory check from a checkout with no active CloudShift cluster.
+
+```sh
+uv run --locked python scripts/with_postgres.py scripts.inventory smoke
+```
+
+The check creates a disposable cluster and database, adds a fixed-size autoscaler and disruption budget to the invoice example, then verifies collection, persistence and API reads. It also checks that the collector cannot read Secrets or modify workloads. Both fixtures are removed on exit.
+
+For a session you can explore, start the invoice cluster and a temporary database-backed API.
+
+```sh
+python scripts/cluster.py up
+uv run --locked python scripts/with_postgres.py scripts.inventory serve
+```
+
+Open [the cluster list](http://127.0.0.1:8000/api/clusters) or use [the interactive API docs](http://127.0.0.1:8000/docs). This session takes one snapshot of the standard invoice workload. The autoscaler and disruption budget are specific to the smoke test.
+
+| Read-only route | Result |
+| --- | --- |
+| `GET /api/clusters` | Cluster IDs and names |
+| `GET /api/clusters/{cluster_id}/workloads` | Deployments in the latest complete scan |
+| `GET /api/workloads/{workload_id}` | Current resource settings, replica counts, autoscaling and disruption constraints |
+| `GET /api/workloads/{workload_id}/versions?limit=20` | Observed versions, newest first, including retired workloads |
+
+Stop the API with Ctrl+C and remove the cluster with `python scripts/cluster.py down`. The temporary database is discarded when the helper exits.
+
+To retain history between sessions, use a dedicated development PostgreSQL database. Create the login roles `cloudshift_inventory` and `cloudshift_api` with connection access and run the [initial migration](infra/postgres/migrations/001_inventory.sql) once as the schema owner. Configure the writer's `INVENTORY_DATABASE_URL` privately for `uv run --locked python -m scripts.inventory collect`. Run this command for each new scan of the registered local cluster. Give the API only the reader's `DATABASE_URL`.
+
 ## Reproduce the Kubernetes smoke test
 
 For a shorter connectivity check without Prometheus or Helm, run `python scripts/cluster.py smoke`. It verifies scheduling, internal DNS, the invoice response and a single kubelet resource sample. On an existing CloudShift cluster, use `python scripts/cluster.py check` to repeat the check.
@@ -85,4 +115,4 @@ uv run --locked pytest
 uv run --locked python scripts/with_postgres.py pytest -m integration
 ```
 
-The default suite uses fixtures, mocks and local HTTP tests. The final command exercises real PostgreSQL authentication, permissions and API responses. CI defines these checks on Python 3.12 and 3.13 and a separate Kubernetes, Prometheus and OpenCost smoke test.
+The default suite uses fixtures, mocks and local HTTP tests. The final command exercises real PostgreSQL authentication, permissions, inventory transactions and API responses. CI defines these checks on Python 3.12 and 3.13 and separate local-cluster checks for costs and inventory.

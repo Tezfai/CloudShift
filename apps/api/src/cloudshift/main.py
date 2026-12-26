@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 from cloudshift.config import Settings
 from cloudshift.database import check_postgres
+from cloudshift.inventory_store import inventory_router
 from cloudshift.opencost import CostSnapshot, IncompleteAllocation, snapshot
 from cloudshift.services import QueryError
 
@@ -24,6 +25,7 @@ class Readiness(BaseModel):
 def create_app(settings: Settings | None = None) -> FastAPI:
     config = settings if settings is not None else Settings()
     app = FastAPI(title="CloudShift", description="AI FinOps Change Planner")
+    app.include_router(inventory_router(config))
 
     @app.get("/health/live", tags=["Health"])
     async def live() -> Liveness:

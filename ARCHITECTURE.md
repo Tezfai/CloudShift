@@ -1,6 +1,6 @@
 # Architecture overview
 
-CloudShift collects evidence for Kubernetes resource planning. The current release measures a single workload in a disposable local cluster.
+CloudShift collects evidence for Kubernetes resource planning. The local cluster hosts a sample invoice service.
 
 ```mermaid
 flowchart LR
@@ -12,14 +12,18 @@ flowchart LR
     end
     P --> C[Observation CLI]
     K -->|Workload identity| C
+    K -->|Deployment and policy reads| I[Inventory collector]
+    I -->|Append snapshots| D[(PostgreSQL)]
     C --> R[Local JSON report]
     O -->|Allocation| A[FastAPI]
     P -->|Requests and unit prices| A
-    A -->|Readiness check| D[(PostgreSQL)]
+    D -->|Workload history| A
 ```
 
 The observation CLI checks workload identity and sample coverage before reporting resource usage and application performance. Raw observations stay on the developer's machine. The [sample results](BENCHMARK.md) explain what the measurements show.
 
-The API compares OpenCost's allocation with a request-based estimate for the same workload and time period. It uses synthetic unit prices and reports no billed savings. The API has no direct Kubernetes access and checks database connectivity separately.
+The inventory collector stores resource requests, limits, replica counts and related autoscaling and disruption constraints. The API reads current and historical snapshots from PostgreSQL without direct Kubernetes access. Full manifests and environment values stay out of the database.
+
+The cost endpoint compares OpenCost's invoice workload allocation with a request-based estimate for the same period. It uses synthetic unit prices and reports no billed savings.
 
 [Run the local example](README.md#measure-a-workload)

@@ -8,12 +8,14 @@ services:
     secrets:
       - admin_password
       - api_password
+      - inventory_password
     ports:
       - "127.0.0.1::5432"
     tmpfs:
       - /var/lib/postgresql/data
     volumes:
       - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./infra/postgres/migrations/001_inventory.sql:/docker-entrypoint-initdb.d/inventory-001.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "cloudshift"]
       interval: 1s
@@ -25,3 +27,5 @@ secrets:
     environment: CLOUDSHIFT_PG_ADMIN_PASSWORD
   api_password:
     environment: CLOUDSHIFT_PG_API_PASSWORD
+  inventory_password:
+    environment: CLOUDSHIFT_PG_INVENTORY_PASSWORD

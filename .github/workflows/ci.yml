@@ -37,7 +37,7 @@ jobs:
         run: uv run --locked python scripts/with_postgres.py pytest -m integration
 
   kind-smoke:
-    name: Kubernetes, Prometheus and OpenCost
+    name: Kubernetes, Prometheus, OpenCost and inventory
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -63,3 +63,5 @@ jobs:
           chmod +x kind kubectl helm
       - name: Verify the invoice workload, telemetry and allocation API in a disposable cluster
         run: uv run --locked python -m scripts.cost smoke
+      - name: Verify scoped Kubernetes reads, inventory persistence and history in a fresh cluster
+        run: uv run --locked python scripts/with_postgres.py scripts.inventory smoke

@@ -39,3 +39,15 @@ class Settings(BaseSettings):
         if not params.get("host") or not params.get("dbname"):
             raise ValueError(message)
         return value
+
+
+class InventorySettings(Settings):
+    """Only the operator CLI loads the dedicated inventory writer URL."""
+
+    inventory_database_url: SecretStr
+
+    @field_validator("inventory_database_url")
+    @classmethod
+    def validate_writer(cls, value: SecretStr) -> SecretStr:
+        cls.validate_database_url(value)
+        return value

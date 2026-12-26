@@ -79,6 +79,15 @@ kubeconfig-*
 *.opencost-snapshot.json
 *.allocation.json
 *.local-pricing.json
+/benchmarks/inventory/
+/infra/inventory/data/
+*.inventory.json
+*.inventory-snapshot.json
+*.k8s-export.yaml
+*.pgdump
+*.backup
+.pgpass
+pgpass.conf
 *.prom
 *.prometheus-snapshot.json
 /grafana-data/
