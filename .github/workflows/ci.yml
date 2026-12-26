@@ -35,3 +35,24 @@ jobs:
         run: uv run --locked pytest
       - name: PostgreSQL integration tests
         run: uv run --locked python scripts/with_postgres.py pytest -m integration
+
+  kind-smoke:
+    name: Local Kubernetes workload
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install verified kind and kubectl binaries
+        shell: bash
+        run: |
+          mkdir -p .local/bin
+          cd .local/bin
+          curl -fsSL --retry 3 https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o kind
+          curl -fsSL --retry 3 https://dl.k8s.io/release/v1.36.4/bin/linux/amd64/kubectl -o kubectl
+          echo 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind' | sha256sum --check
+          echo '8b8f088da2dab964f853b38464033b1be15ede2839eca751482357c45abdd05a  kubectl' | sha256sum --check
+          chmod +x kind kubectl
+      - name: Create cluster, probe invoice service and tear down
+        run: python3 scripts/cluster.py smoke

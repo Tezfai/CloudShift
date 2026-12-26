@@ -1,0 +1,47 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: invoice-probe-
+  namespace: finops-bench
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 45
+  ttlSecondsAfterFinished: 60
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      nodeSelector:
+        cloudshift.dev/pool: benchmark
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: client
+          image: cloudshift.local/invoice:v1
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          command:
+            - python
+            - -IBc
+            - |
+              import http.client
+              import json
+              connection = http.client.HTTPConnection("invoice.finops-bench.svc.cluster.local", timeout=5)
+              connection.request("GET", "/invoice")
+              response = connection.getresponse()
+              if response.status != 200:
+                  raise SystemExit(f"Invoice service returned HTTP {response.status}")
+              print(json.dumps(json.load(response)))

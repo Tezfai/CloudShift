@@ -1,0 +1,150 @@
+{
+  "purpose": "Local infrastructure smoke checks with synthetic invoice data",
+  "source_sha256": {
+    "infra/kind/cluster.yaml": "785034527f085e43241abd4ba727f906bc9539d971df74f0b5fa5fc4fb5be05e",
+    "infra/workloads/invoice.yaml": "a8ddfd1af9e60b843350fd9362632b7051a33ef01147467449e0a3cc047e0183",
+    "infra/workloads/probe.yaml": "785c03bfb0913e2c5d9037ae4a34db34e36ad73bd0f75ebb2531fed7fbd8e438",
+    "benchmarks/workloads/invoice/invoice.py": "8ddbf1a91b75e9d6d2691c5926e9407c9453a623e05311fb9566bb041eff3557",
+    "benchmarks/workloads/invoice/Dockerfile": "d9b666480e3f3d2a9fb2477becd9d57c1ab2b4ed8dbd47e36649517bc3f569f1"
+  },
+  "commands": [
+    "python scripts/cluster.py up",
+    "python scripts/cluster.py check",
+    "python scripts/cluster.py down",
+    "python scripts/cluster.py smoke"
+  ],
+  "reports": {
+    "up": {
+      "cluster": "cloudshift-d4a9e5e4c69b",
+      "kubernetes": "v1.36.4",
+      "ready_nodes": [
+        "cloudshift-d4a9e5e4c69b-control-plane",
+        "cloudshift-d4a9e5e4c69b-worker"
+      ],
+      "namespace": "finops-bench",
+      "pod_uid": "8ba5e515-5dae-4628-b1ac-dd3273c3d943",
+      "image_id": "docker.io/library/import-2026-12-26@sha256:d62c48a095704553a6fcea46045e64f63e2c8eb2fb0d9be3adf7cca8c1cbb698",
+      "restarts": 0,
+      "resources": {
+        "limits": {
+          "cpu": "1",
+          "memory": "512Mi"
+        },
+        "requests": {
+          "cpu": "500m",
+          "memory": "256Mi"
+        }
+      },
+      "invoice": {
+        "lines": 4096,
+        "subtotal_cents": 91753626,
+        "discount_cents": 5352541,
+        "total_cents": 86401085
+      },
+      "kubelet_sample": {
+        "cpu_time": "2026-12-26T01:12:03Z",
+        "cpu_nanocores": 112021,
+        "memory_time": "2026-12-26T01:12:03Z",
+        "working_set_bytes": 11538432
+      },
+      "host": {
+        "kind": "v0.33.0",
+        "kubectl": "v1.36.1",
+        "docker": "29.8.2",
+        "docker_cpus": 20,
+        "docker_memory_bytes": 8197607424,
+        "workspace_free_bytes": 138319802368
+      },
+      "checked_at": "2026-12-26T01:12:03.676690+00:00",
+      "removed": false
+    },
+    "check": {
+      "cluster": "cloudshift-d4a9e5e4c69b",
+      "kubernetes": "v1.36.4",
+      "ready_nodes": [
+        "cloudshift-d4a9e5e4c69b-control-plane",
+        "cloudshift-d4a9e5e4c69b-worker"
+      ],
+      "namespace": "finops-bench",
+      "pod_uid": "8ba5e515-5dae-4628-b1ac-dd3273c3d943",
+      "image_id": "docker.io/library/import-2026-12-26@sha256:d62c48a095704553a6fcea46045e64f63e2c8eb2fb0d9be3adf7cca8c1cbb698",
+      "restarts": 0,
+      "resources": {
+        "limits": {
+          "cpu": "1",
+          "memory": "512Mi"
+        },
+        "requests": {
+          "cpu": "500m",
+          "memory": "256Mi"
+        }
+      },
+      "invoice": {
+        "lines": 4096,
+        "subtotal_cents": 91753626,
+        "discount_cents": 5352541,
+        "total_cents": 86401085
+      },
+      "kubelet_sample": {
+        "cpu_time": "2026-12-26T01:12:43Z",
+        "cpu_nanocores": 390356,
+        "memory_time": "2026-12-26T01:12:43Z",
+        "working_set_bytes": 11014144
+      },
+      "host": {
+        "kind": "v0.33.0",
+        "kubectl": "v1.36.1",
+        "docker": "29.8.2",
+        "docker_cpus": 20,
+        "docker_memory_bytes": 8197607424,
+        "workspace_free_bytes": 137981067264
+      },
+      "checked_at": "2026-12-26T01:12:54.242044+00:00",
+      "removed": false
+    },
+    "smoke": {
+      "cluster": "cloudshift-16042ecf49ac",
+      "kubernetes": "v1.36.4",
+      "ready_nodes": [
+        "cloudshift-16042ecf49ac-control-plane",
+        "cloudshift-16042ecf49ac-worker"
+      ],
+      "namespace": "finops-bench",
+      "pod_uid": "a401a77b-b5bc-4c0a-bfde-3842cf28ac0b",
+      "image_id": "docker.io/library/import-2026-12-26@sha256:d62c48a095704553a6fcea46045e64f63e2c8eb2fb0d9be3adf7cca8c1cbb698",
+      "restarts": 0,
+      "resources": {
+        "limits": {
+          "cpu": "1",
+          "memory": "512Mi"
+        },
+        "requests": {
+          "cpu": "500m",
+          "memory": "256Mi"
+        }
+      },
+      "invoice": {
+        "lines": 4096,
+        "subtotal_cents": 91753626,
+        "discount_cents": 5352541,
+        "total_cents": 86401085
+      },
+      "kubelet_sample": {
+        "cpu_time": "2026-12-26T01:14:40Z",
+        "cpu_nanocores": 96922,
+        "memory_time": "2026-12-26T01:14:40Z",
+        "working_set_bytes": 11546624
+      },
+      "host": {
+        "kind": "v0.33.0",
+        "kubectl": "v1.36.1",
+        "docker": "29.8.2",
+        "docker_cpus": 20,
+        "docker_memory_bytes": 8197607424,
+        "workspace_free_bytes": 137918177280
+      },
+      "checked_at": "2026-12-26T01:14:42.834196+00:00",
+      "removed": true
+    }
+  }
+}

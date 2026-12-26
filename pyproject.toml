@@ -28,6 +28,7 @@ module-root = "apps/api/src"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-ra --strict-config --strict-markers -m 'not integration'"
 markers = ["integration: requires an explicitly configured live PostgreSQL database"]
 
@@ -40,7 +41,9 @@ src = ["apps/api/src"]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
 
 [tool.mypy]
-files = ["apps/api/src", "scripts", "tests"]
+files = ["apps/api/src", "scripts", "benchmarks/workloads", "tests"]
+explicit_package_bases = true
+mypy_path = ["apps/api/src"]
 python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]

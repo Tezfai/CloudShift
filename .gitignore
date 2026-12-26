@@ -13,6 +13,27 @@ PROJECT_INITIALIZATION.md
 *.env
 *.env.*
 .envrc
+.netrc
+.npmrc
+.pypirc
+.docker/
+.config/gh/
+.kubeconfig
+*.kubeconfig-*
+*_kubeconfig
+*_kubeconfig.*
+kubeconfig_*
+*.secret.yaml
+*.secret.yml
+secret.yaml
+secret.yml
+*.local.yaml
+*.local.yml
+*.local.json
+compose.override.yaml
+compose.override.yml
+docker-compose.override.yaml
+docker-compose.override.yml
 .secrets/
 secrets/
 credentials
@@ -38,6 +59,26 @@ kubeconfig-*
 
 # Local data, service state and unreviewed evidence
 /.local/
+/.cache/
+/artifacts/
+/tmp/
+/prometheus-data/
+/grafana-data/
+*.pid
+*.tsdb
+*.dump
+*.sql.gz
+*.tfplan
+*.tfplan.*
+*.tfvars.*
+*.tgz
+*.tar
+*.tar.gz
+# Keep generated benchmark data local. Allow only individually reviewed evidence.
+/benchmarks/results/*
+!/benchmarks/results/phase-2-smoke.json
+/benchmarks/raw/
+/benchmarks/reports/
 pgdata/
 *.sqlite
 *.sqlite3
@@ -46,7 +87,6 @@ pgdata/
 *.tfstate.*
 .terraform/
 *.tfvars
-*.tfvars.json
 
 # Python and test tooling
 .venv/
@@ -58,6 +98,12 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 .pyright/
+.tox/
+.nox/
+.hypothesis/
+.uv-cache/
+coverage.xml
+junit*.xml
 .coverage
 .coverage.*
 htmlcov/
