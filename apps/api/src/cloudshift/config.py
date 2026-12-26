@@ -5,6 +5,8 @@ from psycopg.conninfo import conninfo_to_dict
 from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from cloudshift.services import ServiceUrl
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -17,6 +19,8 @@ class Settings(BaseSettings):
     )
 
     database_url: SecretStr | None = None
+    opencost_url: ServiceUrl | None = None
+    prometheus_url: ServiceUrl | None = None
 
     @field_validator("database_url")
     @classmethod

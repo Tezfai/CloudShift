@@ -106,7 +106,7 @@ def observe(name: str, client: httpx2.Client) -> None:
         print(f"{key:24} {measurement.value!s:24} {measurement.unit}")
 
 
-def install(name: str, temp: Path) -> None:
+def install(name: str, temp: Path, *, cost: bool = False) -> None:
     worker = f"{name}-worker"
     address = ipaddress.IPv4Address(
         kubectl(
@@ -129,6 +129,8 @@ def install(name: str, temp: Path) -> None:
         "template",
         "cloudshift",
         "infra/helm/observability",
+        "--set",
+        f"openCost={str(cost).lower()}",
         "--set-string",
         f"worker={worker}",
         "--set-string",
@@ -144,7 +146,7 @@ def install(name: str, temp: Path) -> None:
 
 
 @contextmanager
-def forward(name: str) -> Iterator[str]:
+def forward(name: str, service: str = "prometheus", port: int = 9090) -> Iterator[str]:
     cmd = kubectl_command(
         name,
         "-n",
@@ -152,17 +154,17 @@ def forward(name: str) -> Iterator[str]:
         "port-forward",
         "--address=127.0.0.1",
         "--pod-running-timeout=30s",
-        "service/prometheus",
-        ":9090",
+        f"service/{service}",
+        f":{port}",
     )
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, encoding="utf-8") as process:
         try:
             assert process.stdout is not None
             match = re.match(
-                r"Forwarding from 127\.0\.0\.1:(\d+) -> 9090", process.stdout.readline()
+                rf"Forwarding from 127\.0\.0\.1:(\d+) -> {port}", process.stdout.readline()
             )
             if not match:
-                raise RuntimeError("Prometheus loopback port forwarding failed")
+                raise RuntimeError(f"{service} loopback port forwarding failed")
             yield f"http://127.0.0.1:{match[1]}"
         finally:
             process.terminate()

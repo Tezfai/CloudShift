@@ -20,6 +20,15 @@ data:
       - job_name: kube-state-metrics
         static_configs:
           - targets: ["kube-state-metrics:8080"]
+{{- if .Values.openCost }}
+      - job_name: opencost
+        static_configs:
+          - targets: ["opencost:9003"]
+        metric_relabel_configs:
+          - source_labels: [__name__]
+            regex: "node_.*_hourly_cost|container_cpu_allocation|container_memory_allocation_bytes|kubecost_cluster_info|kube_pod_labels|kube_namespace_labels|kube_daemonset_labels|kube_replicaset_owner|deployment_match_labels|service_selector_labels|kube_job_owner"
+            action: keep
+{{- end }}
       - job_name: kubelet
         scheme: https
         metrics_path: /metrics/cadvisor
@@ -32,6 +41,8 @@ data:
           server_name: {{ .Values.worker | quote }}
         static_configs:
           - targets: ["{{ required "worker address is required" .Values.address }}:10250"]
+            labels:
+              node: {{ .Values.worker | quote }}
         metric_relabel_configs:
           - source_labels: [namespace, container]
             regex: "finops-bench;invoice"

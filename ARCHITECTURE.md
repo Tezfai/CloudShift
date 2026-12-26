@@ -8,17 +8,18 @@ flowchart LR
         T[Traffic generator] --> W[Invoice service]
         W -->|Request metrics| P[Prometheus]
         K[Kubernetes] -->|Resource settings and usage| P
+        P -->|Time series| O[OpenCost]
     end
     P --> C[Observation CLI]
     K -->|Workload identity| C
     C --> R[Local JSON report]
-    A[FastAPI] -->|Readiness check| D[(PostgreSQL)]
+    O -->|Allocation| A[FastAPI]
+    P -->|Requests and unit prices| A
+    A -->|Readiness check| D[(PostgreSQL)]
 ```
 
 The observation CLI checks workload identity and sample coverage before reporting resource usage and application performance. Raw observations stay on the developer's machine. The [sample results](BENCHMARK.md) explain what the measurements show.
 
-The API runs independently and checks database connectivity. It has no Kubernetes access. The current workflow makes no changes to production workloads.
-
-The next goal is to connect these measurements to cost estimates and human review. A reduction in requested resources alone cannot establish a reduction in a cloud bill.
+The API compares OpenCost's allocation with a request-based estimate for the same workload and time period. It uses synthetic unit prices and reports no billed savings. The API has no direct Kubernetes access and checks database connectivity separately.
 
 [Run the local example](README.md#measure-a-workload)

@@ -2,11 +2,14 @@
 
 from typing import Literal
 
-from fastapi import FastAPI, Response, status
+import httpx2
+from fastapi import FastAPI, HTTPException, Response, status
 from pydantic import BaseModel
 
 from cloudshift.config import Settings
 from cloudshift.database import check_postgres
+from cloudshift.opencost import CostSnapshot, IncompleteAllocation, snapshot
+from cloudshift.services import QueryError
 
 
 class Liveness(BaseModel):
@@ -43,5 +46,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status="not_ready",
             database="unconfigured" if url is None else "unavailable",
         )
+
+    @app.get(
+        "/v1/costs/invoice",
+        tags=["Cost"],
+        responses={503: {"description": "Cost data unavailable or incomplete"}},
+    )
+    def invoice_cost(response: Response) -> CostSnapshot:
+        """Reconcile the last two complete minutes of local CPU and RAM allocation in USD."""
+        headers = {"Cache-Control": "no-store"}
+        response.headers.update(headers)
+        if config.opencost_url is None or config.prometheus_url is None:
+            raise HTTPException(503, "Cost services are unconfigured", headers=headers)
+        try:
+            with (
+                httpx2.Client(
+                    base_url=str(config.opencost_url), timeout=10.0, trust_env=False
+                ) as opencost,
+                httpx2.Client(
+                    base_url=str(config.prometheus_url), timeout=6.0, trust_env=False
+                ) as prometheus,
+            ):
+                return snapshot(opencost, prometheus)
+        except IncompleteAllocation as exc:
+            raise HTTPException(503, str(exc), headers=headers) from None
+        except QueryError:
+            raise HTTPException(503, "Cost services unavailable", headers=headers) from None
 
     return app

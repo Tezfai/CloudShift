@@ -6,6 +6,13 @@
 ARCHITECTURE_GUIDE.md
 TECH_STACK.md
 PROJECT_INITIALIZATION.md
+AGENTS.md
+JOURNAL.md
+DECISIONS.md
+INTEGRATIONS.md
+ROADMAP.md
+BENCHMARK_PLAN.md
+*.private.md
 
 # Secrets and per-machine configuration at any depth
 .env
@@ -66,6 +73,12 @@ kubeconfig-*
 /prometheus/
 /infra/prometheus/data/
 /benchmarks/observations/
+/benchmarks/allocations/
+/opencost-data/
+/infra/opencost/data/
+*.opencost-snapshot.json
+*.allocation.json
+*.local-pricing.json
 *.prom
 *.prometheus-snapshot.json
 /grafana-data/

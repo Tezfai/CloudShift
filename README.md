@@ -4,7 +4,7 @@
 
 CloudShift is a Kubernetes FinOps project. It measures how much CPU and memory a workload uses relative to what it requests, alongside throughput, errors and latency. The goal is to help teams evaluate resource changes before rollout.
 
-Today you can run a synthetic invoice service on a local Kubernetes cluster, generate traffic and collect a validated Prometheus report. The API also supports PostgreSQL health checks. Cost estimates, recommendations and change execution are still in development.
+Run a synthetic invoice service on local Kubernetes, generate traffic and compare an OpenCost allocation with an independent estimate based on resource requests. The API also supports PostgreSQL health checks. Recommendations and change execution are future work.
 
 [Architecture overview](ARCHITECTURE.md) · [Sample results](BENCHMARK.md) · [CI workflow](.github/workflows/ci.yml)
 
@@ -36,6 +36,28 @@ Open [Prometheus](http://127.0.0.1:9090) and query `up` to inspect the three tar
 
 Stop forwarding with Ctrl+C, then run `python scripts/cluster.py down`. The scripts use a temporary kubeconfig. They record the cluster name in `.local/kind/active` and refuse to replace an active cluster. After a hard interruption, check the recorded name against `kind get clusters` before cleanup.
 
+## Check workload cost
+
+With the [same prerequisites](#measure-a-workload) and no active CloudShift cluster, run
+
+```sh
+uv run --locked python -m scripts.cost smoke
+```
+
+This creates a fresh cluster, installs Prometheus and a checksum-verified [OpenCost chart](https://github.com/opencost/opencost-helm-chart/releases/tag/opencost-2.5.37), then runs the traffic and measurement checks. Allow several minutes for startup and two complete minutes of price samples. It calls the FastAPI cost route in process, saves a local JSON report under `.local/allocations/` and tears down the cluster.
+
+To inspect the API directly, use a separate interactive session.
+
+```sh
+python scripts/cluster.py up
+uv run --locked python -m scripts.cost install
+uv run --locked python -m scripts.cost serve
+```
+
+Open [GET /v1/costs/invoice](http://127.0.0.1:8000/v1/costs/invoice). The response includes the time window, synthetic rates, request estimate, observed allocation and coverage checks. A 503 means a service is unavailable, the data is incomplete or the inputs disagree. During startup, wait for the first full window. The cost route works independently of database readiness.
+
+Stop the server with Ctrl+C. Run `uv run --locked python -m scripts.cost collect` to save a snapshot, then `python scripts/cluster.py down` to remove the cluster. For a separately launched API, configure both `OPENCOST_URL` and `PROMETHEUS_URL` to reach the same local fixture. The built-in commands handle forwarding automatically.
+
 ## Reproduce the Kubernetes smoke test
 
 For a shorter connectivity check without Prometheus or Helm, run `python scripts/cluster.py smoke`. It verifies scheduling, internal DNS, the invoice response and a single kubelet resource sample. On an existing CloudShift cluster, use `python scripts/cluster.py check` to repeat the check.
@@ -63,4 +85,4 @@ uv run --locked pytest
 uv run --locked python scripts/with_postgres.py pytest -m integration
 ```
 
-The default suite uses fixtures, mocks and local HTTP tests. The final command exercises real PostgreSQL authentication, permissions and API responses. CI runs these checks on Python 3.12 and 3.13 and the Kubernetes observation separately.
+The default suite uses fixtures, mocks and local HTTP tests. The final command exercises real PostgreSQL authentication, permissions and API responses. CI defines these checks on Python 3.12 and 3.13 and a separate Kubernetes, Prometheus and OpenCost smoke test.

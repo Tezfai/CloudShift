@@ -1,25 +1,20 @@
 """Read-only Prometheus HTTP adapter. Evaluate related queries at one instant."""
 
-import time
 from typing import Literal
 
 import httpx2
-from pydantic import BaseModel, ConfigDict, HttpUrl, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from cloudshift.services import QueryError as QueryError
+from cloudshift.services import ServiceUrl, read
 
 
 class PrometheusSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", env_ignore_empty=True, extra="ignore", hide_input_in_errors=True
     )
-    prometheus_url: HttpUrl
-
-    @field_validator("prometheus_url")
-    @classmethod
-    def validate_url(cls, url: HttpUrl) -> HttpUrl:
-        if url.username or url.password or url.query or url.fragment:
-            raise ValueError("Use a base URL without credentials, query or fragment")
-        return url
+    prometheus_url: ServiceUrl
 
 
 class Series(BaseModel):
@@ -40,31 +35,14 @@ class Envelope(BaseModel):
     warnings: list[str] = []
 
 
-class QueryError(RuntimeError):
-    """Unavailable, partial or invalid Prometheus response."""
-
-
 def query(
     client: httpx2.Client, expression: str, end: float, *, matrix: bool = False
 ) -> list[Series]:
-    for attempt in range(4):
-        try:
-            response = client.get("api/v1/query", params={"query": expression, "time": end})
-        except httpx2.TransportError:
-            pass
-        else:
-            if response.status_code < 500:
-                if response.status_code != 200:
-                    raise QueryError(f"Prometheus returned HTTP {response.status_code}")
-                try:
-                    payload = Envelope.model_validate_json(response.content)
-                except ValidationError:
-                    raise QueryError("Invalid Prometheus response") from None
-                if payload.warnings or payload.data.resultType != (
-                    "matrix" if matrix else "vector"
-                ):
-                    raise QueryError("Prometheus returned incomplete or unexpected data")
-                return payload.data.result
-        if attempt < 3:
-            time.sleep(0.25 * 2**attempt)
-    raise QueryError("Prometheus unavailable after three retries")
+    body = read(client, "Prometheus", "api/v1/query", {"query": expression, "time": str(end)})
+    try:
+        payload = Envelope.model_validate_json(body)
+    except ValidationError:
+        raise QueryError("Invalid Prometheus response") from None
+    if payload.warnings or payload.data.resultType != ("matrix" if matrix else "vector"):
+        raise QueryError("Prometheus returned incomplete or unexpected data")
+    return payload.data.result

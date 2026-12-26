@@ -132,7 +132,7 @@ def test_retry_transport_and_server_errors_only() -> None:
 
     with (
         httpx2.Client(base_url="http://test/", transport=httpx2.MockTransport(respond)) as client,
-        patch("cloudshift.prometheus.time.sleep") as sleep,
+        patch("cloudshift.services.time.sleep") as sleep,
         pytest.raises(QueryError, match="400"),
     ):
         query(client, "up", 100)

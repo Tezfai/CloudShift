@@ -75,7 +75,7 @@ class Observation(BaseModel):
         return not self.issues
 
 
-def coverage(expression: str, rows: list[Series], end: float) -> Coverage:
+def coverage(expression: str, rows: list[Series], end: float, *, seconds: int = WINDOW) -> Coverage:
     """Inspect actual samples. A range query with a fixed step can conceal missed scrapes."""
     issues: set[str] = set()
     if expression.startswith("http_request_duration_seconds_bucket{"):
@@ -96,7 +96,7 @@ def coverage(expression: str, rows: list[Series], end: float) -> Coverage:
             issues.add("empty")
             continue
         times = [t for t, _ in points]
-        if not all(math.isfinite(t) and end - WINDOW < t <= end for t in times):
+        if not all(math.isfinite(t) and end - seconds < t <= end for t in times):
             issues.add("outside_window")
             continue
         latest.append(times[-1])
@@ -122,7 +122,8 @@ def coverage(expression: str, rows: list[Series], end: float) -> Coverage:
         ):
             issues.add("container_restarted")
     samples = min(lengths, default=0)
-    missing = max(0, EXPECTED_SAMPLES - samples) / EXPECTED_SAMPLES
+    expected = seconds // INTERVAL
+    missing = max(0, expected - samples) / expected
     if missing:
         issues.add("missing_samples")
     return Coverage(
