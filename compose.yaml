@@ -16,6 +16,7 @@ services:
     volumes:
       - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
       - ./infra/postgres/migrations/001_inventory.sql:/docker-entrypoint-initdb.d/inventory-001.sql:ro
+      - ./infra/postgres/migrations/002_planning_evidence.sql:/docker-entrypoint-initdb.d/inventory-002.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "cloudshift"]
       interval: 1s

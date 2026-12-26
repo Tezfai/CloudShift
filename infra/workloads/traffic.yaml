@@ -36,10 +36,14 @@ spec:
             - |
               import http.client
               import json
+              import os
               import time
 
+              count = int(os.environ.get("INVOICE_REQUESTS", "480"))
+              if count not in (480, 1120):
+                  raise SystemExit("Unsupported traffic duration")
               start = time.monotonic()
-              for i in range(480):
+              for i in range(count):
                   time.sleep(max(0, start + i / 8 - time.monotonic()))
                   conn = http.client.HTTPConnection("invoice", timeout=3)
                   conn.request("GET", "/invoice")

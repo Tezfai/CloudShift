@@ -1,5 +1,16 @@
 # Workload measurements
 
+## Request planning on the invoice fixture
+
+The [planning check](README.md#review-a-request-change) completed 1,120 synthetic requests. The measured window ran from 20:34 to 20:36 UTC on 26 December 2026. One local invoice replica handled 8.00 requests/s with 1.49 ms p95 handler latency, zero errors and no restarts. The planner used 23 CPU intervals and 24 memory samples.
+
+| Resource | Observed peak | Current request | Proposed request |
+| --- | ---: | ---: | ---: |
+| CPU | 44.97m | 500m | 250m |
+| Memory working set | 14.37 MiB | 256 MiB | 128 MiB |
+
+The stable profile capped each reduction at 50%. At one replica and the synthetic rates below, the hourly request estimate fell from $0.01650 to $0.00825 in the model. Both analyses returned the same proposal. Only the existing workload ran. The test provides no candidate performance, node consolidation or billing result.
+
 ## Modeled allocation
 
 The [cost check](README.md#check-workload-cost) uses one invoice replica on kind. The local rate card `kind-usd-v1` prices one requested CPU core at $0.031 per hour and one GiB of requested memory at $0.004 per hour. Both prices are synthetic.

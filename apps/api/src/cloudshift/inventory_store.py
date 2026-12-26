@@ -1,13 +1,12 @@
 """Append-only, transactional PostgreSQL inventory storage and read models."""
 
-from datetime import datetime
 from uuid import UUID
 
 import psycopg
 from fastapi import APIRouter, HTTPException, Query, Response
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from pydantic import SecretStr, ValidationError
+from pydantic import AwareDatetime, SecretStr, ValidationError
 
 from cloudshift.config import Settings
 from cloudshift.inventory import Cluster, Scan, Workload, digest
@@ -17,7 +16,7 @@ class StoredWorkload(Workload):
     cluster_id: UUID
     namespace: str
     scan_id: UUID
-    collected_at: datetime
+    collected_at: AwareDatetime
 
 
 class InventoryConflict(RuntimeError):

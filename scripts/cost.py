@@ -76,8 +76,7 @@ def install(name: str, temp: Path) -> None:
     )
 
 
-def warm_up(name: str, client: httpx2.Client) -> None:
-    """Wait for actual prices, then fill an aligned window with the invoice traffic."""
+def wait_for_prices(name: str, client: httpx2.Client) -> None:
     for _ in range(30):
         rates = query(
             client,
@@ -92,6 +91,11 @@ def warm_up(name: str, client: httpx2.Client) -> None:
         time.sleep(3)
     else:
         raise RuntimeError("OpenCost has not published worker prices")
+
+
+def warm_up(name: str, client: httpx2.Client) -> None:
+    """Wait for actual prices, then fill an aligned window with the invoice traffic."""
+    wait_for_prices(name, client)
     start = (int(time.time()) // RESOLUTION + 1) * RESOLUTION
     print("Waiting for two complete minutes of priced data...", flush=True)
     time.sleep(max(0, start + 5 - time.time()))

@@ -10,6 +10,7 @@ from cloudshift.config import Settings
 from cloudshift.database import check_postgres
 from cloudshift.inventory_store import inventory_router
 from cloudshift.opencost import CostSnapshot, IncompleteAllocation, snapshot
+from cloudshift.planning_api import planning_router
 from cloudshift.services import QueryError
 
 
@@ -26,6 +27,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     config = settings if settings is not None else Settings()
     app = FastAPI(title="CloudShift", description="AI FinOps Change Planner")
     app.include_router(inventory_router(config))
+    app.include_router(planning_router(config))
 
     @app.get("/health/live", tags=["Health"])
     async def live() -> Liveness:

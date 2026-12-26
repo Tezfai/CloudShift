@@ -37,7 +37,7 @@ jobs:
         run: uv run --locked python scripts/with_postgres.py pytest -m integration
 
   kind-smoke:
-    name: Kubernetes, Prometheus, OpenCost and inventory
+    name: Kubernetes, Prometheus, OpenCost, inventory and planning
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -65,3 +65,5 @@ jobs:
         run: uv run --locked python -m scripts.cost smoke
       - name: Verify scoped Kubernetes reads, inventory persistence and history in a fresh cluster
         run: uv run --locked python scripts/with_postgres.py scripts.inventory smoke
+      - name: Check a reproducible request proposal against live local evidence
+        run: uv run --locked python scripts/with_postgres.py scripts.plan smoke

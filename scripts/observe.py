@@ -12,20 +12,14 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import httpx2
-from pydantic import BaseModel, FiniteFloat, HttpUrl
+from pydantic import HttpUrl
 from scripts import cluster
 from scripts.cluster import kubectl, kubectl_command, run
 
-from cloudshift.evidence import Identity, collect
+from cloudshift.evidence import Identity, Traffic, collect
 from cloudshift.prometheus import PrometheusSettings, query
 
 NAMESPACE = "finops-observe"
-
-
-class Traffic(BaseModel):
-    completed: int
-    elapsed: FiniteFloat
-    end: FiniteFloat
 
 
 def identity(name: str) -> Identity:
@@ -61,10 +55,24 @@ def identity(name: str) -> Identity:
     )
 
 
-def drive(name: str) -> Traffic:
-    job = kubectl(name, "create", "-f", "infra/workloads/traffic.yaml", "-o", "name")
+def drive(name: str, *, extended: bool = False) -> Traffic:
+    path = "infra/workloads/traffic.yaml"
+    if extended:
+        manifest = json.loads(kubectl(name, "create", "--dry-run=client", "-f", path, "-o", "json"))
+        manifest["spec"]["activeDeadlineSeconds"] = 175
+        traffic = manifest["spec"]["template"]["spec"]["containers"][0]
+        traffic["env"] = [{"name": "INVOICE_REQUESTS", "value": "1120"}]
+        job = kubectl(name, "create", "-f", "-", "-o", "name", stdin=json.dumps(manifest))
+    else:
+        job = kubectl(name, "create", "-f", path, "-o", "name")
     kubectl(
-        name, "-n", cluster.NAMESPACE, "wait", "--for=condition=complete", job, "--timeout=110s"
+        name,
+        "-n",
+        cluster.NAMESPACE,
+        "wait",
+        "--for=condition=complete",
+        job,
+        "--timeout=155s" if extended else "--timeout=110s",
     )
     return Traffic.model_validate_json(kubectl(name, "-n", cluster.NAMESPACE, "logs", job))
 

@@ -80,6 +80,12 @@ kubeconfig-*
 *.allocation.json
 *.local-pricing.json
 /benchmarks/inventory/
+/benchmarks/plans/
+*.plan.json
+*.recommendation.json
+*.proposed.yaml
+*.patch
+*.diff
 /infra/inventory/data/
 *.inventory.json
 *.inventory-snapshot.json

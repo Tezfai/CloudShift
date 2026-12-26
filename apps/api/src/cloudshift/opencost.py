@@ -85,10 +85,10 @@ class CostSnapshot(BaseModel):
     target: Target
     pod_uid: UUID
     rates: RateCard
-    request_cores: Decimal
-    request_bytes: int
-    allocated_core_hours: Decimal
-    allocated_byte_hours: Decimal
+    request_cores: Quantity
+    request_bytes: int = Field(ge=0, le=10**18)
+    allocated_core_hours: Quantity
+    allocated_byte_hours: Quantity
     hourly_request_estimate: Charges
     window_request_estimate: Charges
     workload_allocation_cost: Charges
@@ -136,21 +136,19 @@ def fetch(client: httpx2.Client, params: dict[str, str]) -> Allocation:
     return row
 
 
-def verify_metrics(
-    client: httpx2.Client, row: Allocation, end: int
-) -> tuple[UUID, dict[str, Coverage]]:
+def metric_checks(node: str, cpu: Decimal, memory: Decimal) -> dict[str, tuple[str, Decimal]]:
     # Select all invoice request series so an overlapping replica invalidates the window.
     container = 'job="kube-state-metrics",namespace="finops-bench",container="invoice"'
-    worker = f'job="opencost",node="{row.properties.node}"'
+    worker = f'job="opencost",node="{node}"'
     requests = "kube_pod_container_resource_requests"
     checks = {
         "cpu_request": (
             f'{requests}{{{container},resource="cpu",unit="core"}}',
-            row.cpuCoreRequestAverage,
+            cpu,
         ),
         "memory_request": (
             f'{requests}{{{container},resource="memory",unit="byte"}}',
-            row.ramByteRequestAverage,
+            memory,
         ),
         "restarts": (f"kube_pod_container_status_restarts_total{{{container}}}", Decimal(0)),
         "cpu_rate": (f"node_cpu_hourly_cost{{{worker}}}", LOCAL_RATES.per_core_hour),
@@ -158,6 +156,15 @@ def verify_metrics(
     }
     for job in ("opencost", "kube-state-metrics", "kubelet"):
         checks[f"up_{job}"] = (f'up{{job="{job}"}}', Decimal(1))
+    return checks
+
+
+def verify_metrics(
+    client: httpx2.Client, row: Allocation, end: int
+) -> tuple[UUID, dict[str, Coverage]]:
+    checks = metric_checks(
+        row.properties.node, row.cpuCoreRequestAverage, row.ramByteRequestAverage
+    )
     results: dict[str, Coverage] = {}
     identifiers: set[UUID] = set()
     for key, (selector, expected) in checks.items():

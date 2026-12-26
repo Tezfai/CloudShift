@@ -146,17 +146,21 @@ def main() -> None:
                 verify_saved(scan, Settings())
                 print("Verified scoped reads, CPU, memory, HPA, PDB, replay and API history.")
     if args.action == "serve":
-        # The API reads PostgreSQL after the temporary operator kubeconfig has been removed.
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key not in {"INVENTORY_DATABASE_URL", "KUBECONFIG"}
-        }
-        subprocess.run(
-            [sys.executable, "-m", "uvicorn", "cloudshift.main:create_app", "--factory"],
-            env=env,
-            check=True,
-        )
+        serve()
+
+
+def serve() -> None:
+    # The API reads PostgreSQL after the temporary operator kubeconfig has been removed.
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"INVENTORY_DATABASE_URL", "KUBECONFIG"}
+    }
+    subprocess.run(
+        [sys.executable, "-m", "uvicorn", "cloudshift.main:create_app", "--factory"],
+        env=env,
+        check=True,
+    )
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ from itertools import pairwise
 from typing import Literal
 
 import httpx2
-from pydantic import BaseModel, Field, FiniteFloat
+from pydantic import AwareDatetime, BaseModel, Field, FiniteFloat
 
 from cloudshift.prometheus import Series, query
 
@@ -35,6 +35,12 @@ LATENCY_BOUNDS = frozenset(
 )
 
 
+class Traffic(BaseModel):
+    completed: int
+    elapsed: FiniteFloat
+    end: FiniteFloat
+
+
 class Identity(BaseModel):
     workload_uid: str
     manifest_resource_version: str
@@ -49,7 +55,7 @@ class Coverage(BaseModel):
     series_count: int
     sample_count: int
     missing_sample_ratio: float
-    last_sample_at: datetime | None
+    last_sample_at: AwareDatetime | None
     issues: list[str]
 
 
@@ -59,15 +65,23 @@ class Measurement(BaseModel):
     value: FiniteFloat | None
 
 
+class UsageSamples(BaseModel):
+    """CPU deltas per actual scrape interval and memory working-set samples."""
+
+    cpu_millicores: list[FiniteFloat]
+    memory_bytes: list[FiniteFloat]
+
+
 class Observation(BaseModel):
     source: Literal["prometheus"] = "prometheus"
     workload: Identity
-    window_start: datetime
-    window_end: datetime
-    collected_at: datetime
+    window_start: AwareDatetime
+    window_end: AwareDatetime
+    collected_at: AwareDatetime
     scrape_interval_seconds: int = INTERVAL
     coverage: dict[str, Coverage]
     measurements: dict[str, Measurement]
+    usage: UsageSamples | None = None
     issues: list[str]
 
     @property
@@ -163,16 +177,16 @@ def selectors(identity: Identity) -> dict[str, str]:
     return expressions
 
 
-def queries(raw: dict[str, str]) -> dict[str, tuple[str, str]]:
+def queries(raw: dict[str, str], seconds: int = WINDOW) -> dict[str, tuple[str, str]]:
     def rate(key: str) -> str:
-        return f"rate({raw[key]}[{WINDOW}s])"
+        return f"rate({raw[key]}[{seconds}s])"
 
     throughput = rate("requests")
     results = {
         "cpu_usage": ("cores", rate("cpu")),
-        "memory_working_set": ("bytes", f"avg_over_time({raw['memory']}[{WINDOW}s])"),
+        "memory_working_set": ("bytes", f"avg_over_time({raw['memory']}[{seconds}s])"),
         "throttle_fraction": ("fraction", f"{rate('throttled')} / {rate('periods')}"),
-        "oom_events": ("count", f"increase({raw['oom']}[{WINDOW}s])"),
+        "oom_events": ("count", f"increase({raw['oom']}[{seconds}s])"),
         "throughput": ("requests/second", throughput),
         "error_rate": ("fraction", f"{rate('errors')} / {throughput}"),
         "restarts": ("count", raw["restarts"]),
@@ -189,17 +203,36 @@ def queries(raw: dict[str, str]) -> dict[str, tuple[str, str]]:
     return results
 
 
-def collect(client: httpx2.Client, identity: Identity, end: float) -> Observation:
+def collect(
+    client: httpx2.Client, identity: Identity, end: float, *, seconds: int = WINDOW
+) -> Observation:
+    if seconds < 2 * INTERVAL or seconds % INTERVAL:
+        raise ValueError("Expected a window of at least two whole scrape intervals")
     raw = selectors(identity)
+    cpu: list[float] = []
+    memory: list[float] = []
     inputs: dict[str, Coverage] = {}
     results: dict[str, Measurement] = {}
     issues: list[str] = []
     for key, selector in raw.items():
-        expression = f"{selector}[{WINDOW}s]"
+        expression = f"{selector}[{seconds}s]"
         rows = query(client, expression, end, matrix=True)
-        inputs[key] = coverage(expression, rows, end)
+        inputs[key] = coverage(expression, rows, end, seconds=seconds)
         issues.extend(f"{key}:{issue}" for issue in inputs[key].issues)
-    for key, (unit, expression) in queries(raw).items():
+        if inputs[key].issues:
+            continue
+        points = rows[0].values or []
+        if key == "cpu":
+            # A reset or nonfinite rate invalidates this evidence instead of clipping a spike.
+            for (t0, v0), (t1, v1) in pairwise(points):
+                rate = (v1 - v0) * 1000 / (t1 - t0)
+                if rate < 0 or not math.isfinite(rate):
+                    issues.append("cpu:invalid_delta")
+                    break
+                cpu.append(rate)
+        elif key == "memory":
+            memory = [value for _, value in points]
+    for key, (unit, expression) in queries(raw, seconds).items():
         values = query(client, expression, end)
         point = values[0].value if len(values) == 1 else None
         value = point[1] if point and math.isfinite(point[1]) else None
@@ -215,10 +248,11 @@ def collect(client: httpx2.Client, identity: Identity, end: float) -> Observatio
         issues.append("stale_or_future_window")
     return Observation(
         workload=identity,
-        window_start=datetime.fromtimestamp(end - WINDOW, UTC),
+        window_start=datetime.fromtimestamp(end - seconds, UTC),
         window_end=datetime.fromtimestamp(end, UTC),
         collected_at=datetime.fromtimestamp(collected, UTC),
         coverage=inputs,
         measurements=results,
+        usage=UsageSamples(cpu_millicores=cpu, memory_bytes=memory) if not issues else None,
         issues=issues,
     )

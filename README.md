@@ -4,9 +4,42 @@
 
 CloudShift is a Kubernetes FinOps project. It measures how much CPU and memory a workload uses relative to what it requests, alongside throughput, errors and latency. The goal is to help teams evaluate resource changes before rollout.
 
-Run a synthetic invoice service on local Kubernetes, collect Deployment inventory in PostgreSQL and compare an OpenCost allocation with an estimate based on resource requests. Recommendations and change execution are future work.
+The [local planner](#review-a-request-change) runs a synthetic invoice service, measures demand and estimates how a request change would affect hourly cost at a fixed replica count. It returns a reviewable diff or explains why it withheld a proposal. It never applies a change.
 
 [Architecture overview](ARCHITECTURE.md) · [Sample results](BENCHMARK.md) · [CI workflow](.github/workflows/ci.yml)
+
+## Review a request change
+
+With Docker Compose, the [Kubernetes prerequisites](#measure-a-workload) and no active CloudShift cluster, run
+
+```sh
+uv sync --locked
+uv run --locked python scripts/with_postgres.py scripts.plan smoke
+```
+
+Allow several minutes. The check creates a disposable kind cluster and PostgreSQL database, sends 1,120 invoice requests and aligns two minutes of Prometheus data with an OpenCost allocation. It evaluates the same evidence twice, checks that an unknown profile produces no proposal and verifies that the workload identity is unchanged. The terminal shows the request diff and modeled cost. The evidence and decision remain in an ignored `.local/plans/*.plan.json` file after teardown.
+
+After teardown, run `uv run --locked python -m scripts.plan replay <scan_id>` using the UUID from the report filename. Replay checks the saved decision against the recorded workload, evidence and review time. This historical check neither refreshes evidence nor authorizes a deployment.
+
+To explore the API, run the following commands in a fresh session.
+
+```sh
+python scripts/cluster.py up
+uv run --locked python -m scripts.cost install
+uv run --locked python scripts/with_postgres.py scripts.plan serve
+```
+
+Open the [interactive API](http://127.0.0.1:8000/docs) and use the workload ID from the review file or [inventory routes](#inspect-deployment-inventory).
+
+| Request | What to inspect |
+| --- | --- |
+| `GET /api/workloads/{workload_id}/evidence` | The latest scan's queries, coverage, usage samples, prices and traffic |
+| `POST /api/workloads/{workload_id}/analyze` with `{"profile":"stable"}` | The evidence ID, sizing inputs, proposed requests, diff and cost estimate |
+| The same POST with `{}` | An abstention with reason codes |
+
+The planner reads stored evidence for the single invoice replica. It accepts `stable`, `bursty`, `latency-critical`, `batch` and `unknown`. It withholds proposals for stale or incomplete inputs, workload changes, unhealthy baselines and autoscalers. After five minutes from the window end, collect again by restarting the serve command. Stop it with Ctrl+C, then run `python scripts/cluster.py down`.
+
+For a persistent [development database](#inspect-deployment-inventory), apply the [evidence migration](infra/postgres/migrations/002_planning_evidence.sql) after the inventory migration. With both database URLs set privately, use `uv run --locked python -m scripts.plan collect` on the registered cluster after installing OpenCost. The API needs only the reader URL.
 
 ## Measure a workload
 
@@ -115,4 +148,4 @@ uv run --locked pytest
 uv run --locked python scripts/with_postgres.py pytest -m integration
 ```
 
-The default suite uses fixtures, mocks and local HTTP tests. The final command exercises real PostgreSQL authentication, permissions, inventory transactions and API responses. CI defines these checks on Python 3.12 and 3.13 and separate local-cluster checks for costs and inventory.
+The default suite uses fixtures, mocks and local HTTP tests. The final command exercises real PostgreSQL authentication, permissions, inventory transactions, evidence storage and API responses. CI defines these checks on Python 3.12 and 3.13 and separate cluster checks for costs, inventory and planning.

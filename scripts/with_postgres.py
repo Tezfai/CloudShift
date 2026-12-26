@@ -40,7 +40,7 @@ def main(args: list[str]) -> int:
         url = f"postgresql://cloudshift_api:{api_password}@{host}:{port}/cloudshift"
         child = {**os.environ, "DATABASE_URL": url}
         child.pop("INVENTORY_DATABASE_URL", None)
-        if args[0] in ("scripts.inventory", "pytest"):
+        if args[0] in ("scripts.inventory", "scripts.plan", "pytest"):
             child["INVENTORY_DATABASE_URL"] = (
                 f"postgresql://cloudshift_inventory:{inventory_password}@{host}:{port}/cloudshift"
             )
