@@ -1,0 +1,85 @@
+# Root notes and local planning documents stay private by default.
+/*.md
+!/README.md
+!/ARCHITECTURE.md
+!/BENCHMARK.md
+ARCHITECTURE_GUIDE.md
+TECH_STACK.md
+PROJECT_INITIALIZATION.md
+
+# Secrets and per-machine configuration at any depth
+.env
+.env.*
+*.env
+*.env.*
+.envrc
+.secrets/
+secrets/
+credentials
+credentials.*
+*.token
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+.aws/
+.azure/
+.ssh/
+.kube/
+kubeconfig
+kubeconfig.*
+kubeconfig-*
+*.kubeconfig
+*.kubeconfig.*
+*-kubeconfig
+*-kubeconfig.*
+
+# Local data, service state and unreviewed evidence
+/.local/
+pgdata/
+*.sqlite
+*.sqlite3
+*.log
+*.tfstate
+*.tfstate.*
+.terraform/
+*.tfvars
+*.tfvars.json
+
+# Python and test tooling
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+.coverage
+.coverage.*
+htmlcov/
+coverage/
+dist/
+build/
+
+# Web tooling
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+playwright-report/
+test-results/
+
+# Editors and OS metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Keep the root template and these rules eligible for version control.
+!/.env.example
+!/.gitignore

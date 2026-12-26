@@ -1,0 +1,47 @@
+[project]
+name = "cloudshift"
+version = "0.1.0"
+description = "Evidence-driven Kubernetes resource change planning"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.120,<1",
+    "psycopg[binary]>=3.2,<4",
+    "pydantic>=2.11,<3",
+    "pydantic-settings>=2.10,<3",
+    "uvicorn>=0.35,<1",
+]
+
+[dependency-groups]
+dev = [
+    "httpx2>=2,<3",
+    "mypy>=1.16,<3",
+    "pytest>=9,<10",
+    "ruff>=0.13,<1",
+]
+
+[build-system]
+requires = ["uv_build>=0.14,<0.15"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = "apps/api/src"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-config --strict-markers -m 'not integration'"
+markers = ["integration: requires an explicitly configured live PostgreSQL database"]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = [".local"]
+src = ["apps/api/src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.mypy]
+files = ["apps/api/src", "scripts", "tests"]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+show_error_codes = true

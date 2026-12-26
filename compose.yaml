@@ -1,0 +1,27 @@
+# Disposable PostgreSQL for scripts/with_postgres.py. No persistent volumes.
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    environment:
+      POSTGRES_DB: cloudshift
+      POSTGRES_PASSWORD_FILE: /run/secrets/admin_password
+    secrets:
+      - admin_password
+      - api_password
+    ports:
+      - "127.0.0.1::5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    volumes:
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "cloudshift"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+secrets:
+  admin_password:
+    environment: CLOUDSHIFT_PG_ADMIN_PASSWORD
+  api_password:
+    environment: CLOUDSHIFT_PG_API_PASSWORD
