@@ -17,7 +17,7 @@ from scripts.cluster import kubectl, run
 
 from cloudshift.config import Settings
 from cloudshift.main import create_app
-from cloudshift.opencost import RESOLUTION, SECONDS, CostSnapshot
+from cloudshift.opencost import RESOLUTION, SECONDS, CostSnapshot, IncompleteAllocation
 from cloudshift.pricing import LOCAL_RATES
 from cloudshift.prometheus import query
 
@@ -103,14 +103,22 @@ def warm_up(name: str, client: httpx2.Client) -> None:
     time.sleep(max(0, start + SECONDS + 12 - time.time()))
 
 
-def collect(name: str, settings: Settings) -> None:
-    before = observe.identity(name)
-    # In-process API request. Both upstream HTTP services are real.
+def api_snapshot(settings: Settings) -> CostSnapshot:
+    """Use the same public contract for live cost checks and the planner."""
     with TestClient(create_app(settings)) as client:
         response = client.get("/v1/costs/invoice")
-    if response.status_code != 200:
-        raise SystemExit(response.json()["detail"])
-    report = CostSnapshot.model_validate_json(response.content)
+    if response.status_code == 503:
+        raise IncompleteAllocation(response.json()["detail"])
+    response.raise_for_status()
+    return CostSnapshot.model_validate_json(response.content)
+
+
+def collect(name: str, settings: Settings) -> None:
+    before = observe.identity(name)
+    try:
+        report = api_snapshot(settings)
+    except IncompleteAllocation as exc:
+        raise SystemExit(str(exc)) from None
     if (
         before != observe.identity(name)
         or report.target.cluster != name

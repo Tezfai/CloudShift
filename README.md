@@ -8,6 +8,43 @@ The [local planner](#review-a-request-change) runs a synthetic invoice service, 
 
 [Architecture overview](ARCHITECTURE.md) · [Sample results](BENCHMARK.md) · [CI workflow](.github/workflows/ci.yml)
 
+## Check a proposal before approval
+
+On x86-64 Linux or Windows, use Docker Compose and the [local Kubernetes tools](#measure-a-workload). Run from a checkout with no active CloudShift cluster.
+
+```sh
+uv sync --locked
+uv run --locked python -m scripts.policy install
+uv run --locked python -m scripts.policy test
+uv run --locked python scripts/with_postgres.py scripts.safety smoke
+```
+
+The installer verifies a pinned Open Policy Agent binary under `.local/bin`. The smoke test measures a fresh workload, checks the proposed fields and runs strict Kubernetes admission previews for the baseline and candidate. The preview service account is confined to an empty, disposable namespace. An admission policy requires dry runs there.
+
+The check deliberately tries a forbidden replica edit, an anonymous decision and a mismatched review. It saves the replayable plan under `.local/plans/` and the review under `.local/safety/` with the same scan ID. Both directories are ignored. It verifies that the sandbox is empty and tears down the cluster and database. **It grants no approval and deploys no candidate.**
+
+### Review interactively
+
+For a local review, set `APPROVAL_REVIEWER` to a short reviewer ID and `APPROVAL_TOKEN` to a fresh, private random value of at least 32 ASCII characters from a password manager. Use the process environment or the ignored root `.env`. The database helper supplies the three application connections.
+
+```sh
+uv run --locked python scripts/with_postgres.py scripts.safety serve
+```
+
+Open the separate [review API](http://127.0.0.1:8001/docs) and authenticate with the bearer token. Read `GET /api/recommendations/{candidate_id}` using the candidate ID from the terminal.
+
+| Review field | What to check |
+| --- | --- |
+| `ticket.basis` | Baseline throughput, errors, throttling and p95 latency, plus the measurement window and request counts |
+| `ticket.basis.derivation` | CPU and memory peaks and which bound determined each target before rounding |
+| `ticket.basis.estimate` | Hourly request costs at fixed replicas and synthetic rates. Observed allocation covers the baseline window only. Candidate performance, feasible node reductions and billed savings are unknown. |
+| `ticket.diff`, `ticket.sandbox`, `ticket.expires_at` | Exact request changes, temporary target and deadline |
+| `status` | Only a pending review accepts a decision. A newer scan supersedes the review. |
+
+To decide, post the returned `review_id` as the only JSON field to the same path with `/approve-experiment` or `/reject` appended. Read the recommendation again to check its status and receipt.
+
+Approval is limited to one isolated experiment. The review expires after at most three minutes and cannot outlive its evidence. The service rechecks the live state and policy before accepting approval. There is no execution or export route. Stop the server with Ctrl+C to remove the temporary fixtures. The ordinary workload API retains read-only access.
+
 ## Review a request change
 
 With Docker Compose, the [Kubernetes prerequisites](#measure-a-workload) and no active CloudShift cluster, run
@@ -148,4 +185,6 @@ uv run --locked pytest
 uv run --locked python scripts/with_postgres.py pytest -m integration
 ```
 
-The default suite uses fixtures, mocks and local HTTP tests. The final command exercises real PostgreSQL authentication, permissions, inventory transactions, evidence storage and API responses. CI defines these checks on Python 3.12 and 3.13 and separate cluster checks for costs, inventory and planning.
+The default suite uses fixtures, mocks and local HTTP tests. The final command exercises real PostgreSQL authentication, permissions, inventory transactions, evidence storage and single-use decisions with synthetic reviewers. The disposable database helper requires a local Docker socket or Docker Desktop Linux engine.
+
+CI defines these checks on Python 3.12 and 3.13. The Kubernetes job runs the policy tests and uses two disposable clusters. One checks the autoscaler and disruption budget. The other uses one measurement window for the cost API, reproducible planning and isolated admission previews.

@@ -2,14 +2,18 @@
 
 from datetime import datetime, timedelta
 from decimal import Decimal
+from math import isclose
+from statistics import fmean
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, ValidationInfo, field_validator
 
 from cloudshift.evidence import (
     INTERVAL,
     LATENCY_BOUNDS,
+    MAX_GAP,
+    MIN_GAP,
     Coverage,
     Observation,
     Traffic,
@@ -18,8 +22,14 @@ from cloudshift.evidence import (
 )
 from cloudshift.inventory import Cluster, Digest, Record, digest
 from cloudshift.inventory_store import StoredWorkload
-from cloudshift.opencost import RESOLUTION, SECONDS, CostSnapshot, allocation_query, metric_checks
-from cloudshift.pricing import LOCAL_RATES, price, prorate
+from cloudshift.opencost import (
+    RESOLUTION,
+    SECONDS,
+    CostSnapshot,
+    allocation_query,
+    costs_reconcile,
+    metric_checks,
+)
 from cloudshift.sizing import (
     MIB,
     POLICIES,
@@ -29,6 +39,7 @@ from cloudshift.sizing import (
     Profile,
     Requests,
     ScalingCheck,
+    bounds,
     compare,
     project_scaling,
     size,
@@ -80,9 +91,33 @@ class Decision(Record):
     evidence_id: Digest | None
     profile: Profile
     policy: Policy | None
+    candidate: Candidate | None
     derivation: Derivation | None
     scaling_checks: list[ScalingCheck]
-    candidate: Candidate | None
+
+    @field_validator("derivation")
+    @classmethod
+    def restore_bindings(cls, stats: Derivation | None, info: ValidationInfo) -> Derivation | None:
+        """Recover the pre-rounding constraints for previously saved candidate reports."""
+        candidate = info.data.get("candidate")
+        policy = info.data.get("policy")
+        if (
+            stats is None
+            or stats.cpu_binding is not None
+            or stats.memory_binding is not None
+            or candidate is None
+            or policy is None
+        ):
+            return stats
+        (cpu, _), (memory, _) = bounds(
+            candidate.current,
+            policy,
+            stats.cpu_percentile_m,
+            stats.cpu_peak_m,
+            stats.memory_percentile_bytes,
+            stats.memory_peak_bytes,
+        )
+        return stats.model_copy(update={"cpu_binding": cpu, "memory_binding": memory})
 
 
 def _complete(check: Coverage, end: datetime, series: int = 1) -> bool:
@@ -92,7 +127,7 @@ def _complete(check: Coverage, end: datetime, series: int = 1) -> bool:
         and check.sample_count == SAMPLES
         and check.missing_sample_ratio == 0
         and check.last_sample_at is not None
-        and 0 <= (end - check.last_sample_at).total_seconds() <= 2 * INTERVAL
+        and 0 <= (end - check.last_sample_at).total_seconds() <= MAX_GAP
     )
 
 
@@ -114,8 +149,9 @@ def _telemetry(obs: Observation, item: StoredWorkload) -> list[str]:
         or len(usage.cpu_millicores) != SAMPLES - 1
         or len(usage.memory_bytes) != SAMPLES
         or min(usage.cpu_millicores) < 0
-        or max(usage.cpu_millicores) <= 0
+        or not 0 < max(usage.cpu_millicores) < 2**63
         or min(usage.memory_bytes) <= 0
+        or max(usage.memory_bytes) >= 2**63
     ):
         return ["incomplete_telemetry"]
     values: dict[str, float] = {}
@@ -128,6 +164,19 @@ def _telemetry(obs: Observation, item: StoredWorkload) -> list[str]:
             return ["invalid_measurement"]
         values[key] = reading.value
     problems = []
+    # avg_over_time gives each scrape equal weight. On replay we have CPU
+    # interval rates but not individual timestamps. Bound the counter delta
+    # by the allowed scrape gaps, and its duration by the two edge gaps.
+    cpu_mean = values["cpu_usage"] * 1000
+    total = sum(usage.cpu_millicores)
+    low = total * MIN_GAP / SECONDS
+    high = min(max(usage.cpu_millicores), total * MAX_GAP / (SECONDS - 2 * MAX_GAP))
+    if (
+        not isclose(values["memory_working_set"], fmean(usage.memory_bytes))
+        or cpu_mean < low * (1 - 1e-7)
+        or cpu_mean > high * (1 + 1e-7)
+    ):
+        problems.append("inconsistent_usage")
     if (
         values["restarts"]
         or values["oom_events"]
@@ -158,7 +207,6 @@ def _cost_valid(evidence: PlanningEvidence, item: StoredWorkload, now: datetime)
         return False
     request = item.details.containers[0].requests
     end = obs.window_end
-    hourly = price(cost.request_cores, Decimal(cost.request_bytes))
     checks = metric_checks(cost.target.node, cost.request_cores, Decimal(cost.request_bytes))
     return (
         cost.target.cluster == evidence.cluster.name
@@ -172,16 +220,9 @@ def _cost_valid(evidence: PlanningEvidence, item: StoredWorkload, now: datetime)
         and cost.allocation_query == allocation_query(int(end.timestamp()))
         and 0 <= (cost.collected_at - end).total_seconds() <= 90
         and cost.collected_at <= item.collected_at <= now
-        and cost.rates == LOCAL_RATES
         and cost.request_cores * 1000 == request.cpu_millicores
         and cost.request_bytes == request.memory_bytes
-        and cost.hourly_request_estimate == hourly
-        and cost.window_request_estimate == prorate(hourly, SECONDS)
-        and cost.workload_allocation_cost.total > 0
-        and cost.allocated_core_hours > 0
-        and cost.allocated_byte_hours > 0
-        and cost.allocation_minus_request_usd
-        == (cost.workload_allocation_cost.total - cost.window_request_estimate.total)
+        and costs_reconcile(cost)
         and cost.coverage.keys() == checks.keys()
         and all(
             _complete(check, end) and check.query == f"{checks[key][0]}[{SECONDS}s]"
@@ -211,7 +252,7 @@ def _issues(item: StoredWorkload, evidence: PlanningEvidence, now: datetime) -> 
         or obs.window_end.timestamp() % RESOLUTION
         or not 0 <= (obs.collected_at - obs.window_end).total_seconds() <= 30
         or not obs.collected_at <= item.collected_at <= now
-        or now - obs.window_end > MAX_AGE
+        or now - obs.window_end >= MAX_AGE
     ):
         issues.append("stale_or_misaligned_window")
     if (
@@ -275,6 +316,8 @@ def analyze(
     if (
         not cpu
         or not memory
+        or memory % MIB
+        or (policy and (cpu < policy.cpu_floor_m or memory < policy.memory_floor_mib * MIB))
         or cpu > (app.limits.cpu_millicores or 0)
         or memory > (app.limits.memory_bytes or 0)
     ):

@@ -93,15 +93,37 @@ def test_coverage_checks_real_histogram_boundaries() -> None:
     assert "invalid_histogram_buckets" in coverage(query_text, rows, 100).issues
 
 
+@pytest.mark.parametrize("issue", ["out_of_order", "misaligned", "missing"])
+def test_histogram_samples_must_be_cumulative_and_scraped_together(issue: str) -> None:
+    rows = [Series(metric={"le": str(b)}, values=samples()) for b in sorted(LATENCY_BOUNDS)]
+    first = rows[0].values
+    assert first
+    if issue == "missing":
+        first.pop()
+    elif issue == "misaligned":
+        first[-1] = (99.5, 1)
+    else:
+        first[-1] = (99, 2)
+    report = coverage("http_request_duration_seconds_bucket{}[40s]", rows, 100)
+    assert "inconsistent_histogram" in report.issues
+
+
 @pytest.mark.parametrize(
     ("expression", "points", "issue"),
     [
         ("up{}", samples(0), "target_down"),
         ("container_last_seen{}", samples(25), "stale_container_stats"),
+        ("container_last_seen{}", samples(200), "stale_container_stats"),
         ("kube_pod_container_status_restarts_total{}", samples(), "container_restarted"),
         ("kube_pod_container_resource_requests{}", [*samples()[:-1], (99, 2)], "resource_changed"),
+        ("http_requests_total{}", [*samples()[:-1], (99, 0)], "counter_reset"),
+        ("container_oom_events_total{}", [*samples()[:-1], (99, 0)], "counter_reset"),
         ("counter", samples()[:-3], "stale"),
+        ("counter", samples()[1:], "scrape_gap"),
+        ("counter", [*samples()[:-1], (95, 1)], "scrape_gap"),
+        ("counter", [*samples(), (100, 1)], "excess_samples"),
         ("counter", samples()[:3] + samples()[4:], "scrape_gap"),
+        ("counter", samples(-1), "negative_sample"),
         ("counter", samples(float("nan")), "nonfinite"),
         ("counter", [], "missing_samples"),
     ],
@@ -111,7 +133,7 @@ def test_invalid_samples_are_explicit(
 ) -> None:
     result = coverage(expression, [Series(metric={}, values=points)], 100)
     assert issue in result.issues
-    assert result.missing_sample_ratio == 1 - len(points) / 8
+    assert result.missing_sample_ratio == max(0, 1 - len(points) / 8)
 
 
 def test_absent_series_cannot_pass_as_zero() -> None:
@@ -178,6 +200,10 @@ def test_observation_rejects_stale_window_and_undefined_latency() -> None:
     ) -> list[Series]:
         assert end == 100
         if not matrix:
+            if "avg_over_time" in expression:
+                return [Series(metric={}, value=(end - 5, 1))]
+            if "kube_pod_container_resource_requests" in expression:
+                return [Series(metric={}, value=(end, 2))]
             return [
                 Series(
                     metric={}, value=(end, math.nan if "histogram_quantile" in expression else 1)
@@ -185,11 +211,18 @@ def test_observation_rejects_stale_window_and_undefined_latency() -> None:
             ]
         if "duration_seconds_bucket" in expression:
             return [Series(metric={"le": str(b)}, values=samples()) for b in LATENCY_BOUNDS]
+        if expression.startswith("http_requests_total"):
+            return [Series(metric={}, values=samples(2))]
         return [Series(metric={}, values=samples(0) if "restarts" in expression else samples())]
 
     with httpx2.Client() as client, patch("cloudshift.evidence.query", side_effect=fake_query):
         report = collect(client, identity, 100)
     assert report.measurements["latency_p95"].value is None
     assert "latency_p95:invalid_measurement" in report.issues
+    assert "memory_working_set:misaligned_measurement" in report.issues
+    assert "cpu_request:inconsistent_gauge" in report.issues
+    assert "cpu_usage:inconsistent_rate" in report.issues
+    assert "throughput:inconsistent_rate" in report.issues
+    assert "latency:request_count_mismatch" in report.issues
     assert "stale_or_future_window" in report.issues
     assert not report.usable

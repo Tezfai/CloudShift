@@ -18,10 +18,14 @@ flowchart LR
     O -->|Allocation| A[FastAPI]
     P -->|Requests and unit prices| A
     C -->|Planning evidence| D
-    O -->|Priced window| C
+    A -->|Priced window| C
     D -->|Workload history and evidence| A
     A --> S[Deterministic planner]
     S --> V[Request diff or abstention]
+    V -->|Proposal| G[Field and policy checks]
+    G --> P2[Kubernetes dry run]
+    P2 --> H[Local human review]
+    H -->|Decision| D
 ```
 
 The observation CLI checks workload identity and sample coverage before reporting resource usage and application performance. Raw observations stay on the developer's machine. The [sample results](BENCHMARK.md) explain what the measurements show.
@@ -30,6 +34,8 @@ The inventory collector stores resource requests, limits, replica counts and rel
 
 The cost endpoint compares OpenCost's invoice workload allocation with a request-based estimate for the same period. It uses synthetic unit prices and reports no billed savings.
 
-The planner matches a workload version to its usage and cost window. It evaluates the selected profile, checks for autoscaling risk and returns a CPU and memory request diff or an explanation for withholding it. The review path has no Kubernetes write access.
+The planner matches a workload version to its usage and cost window. It checks telemetry against the underlying samples and reconciles CPU and memory costs independently. The result explains which constraints determined the proposed requests or why the planner withheld a change. Autoscaled workloads receive risk projections only when the evidence supports them.
+
+The separate [review service](README.md#check-a-proposal-before-approval) checks the proposal with Open Policy Agent, confirms the admission guard rejects an invalid request and compares two server-side previews in a temporary namespace. The time-limited decision covers the measurements, modeled cost, exact diff and workload version. The service checks for newer scans before recording or consuming a decision. It cannot deploy a candidate or export a patch.
 
 [Run the local example](README.md#review-a-request-change)

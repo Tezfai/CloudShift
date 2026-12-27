@@ -13,6 +13,9 @@ INTEGRATIONS.md
 ROADMAP.md
 BENCHMARK_PLAN.md
 *.private.md
+*.local.md
+*.md.bak
+*.md~
 
 # Secrets and per-machine configuration at any depth
 .env
@@ -65,7 +68,7 @@ kubeconfig-*
 *-kubeconfig.*
 
 # Local data, service state and unreviewed evidence
-/.local/
+.local/
 /.cache/
 /artifacts/
 /tmp/
@@ -81,7 +84,23 @@ kubeconfig-*
 *.local-pricing.json
 /benchmarks/inventory/
 /benchmarks/plans/
+/benchmarks/approvals/
+/benchmarks/safety/
+/infra/policy/.cache/
+*.approval.json
+*.approval.json.*
+*.approval-token
+*.dry-run.json
+*.dry-run.yaml
+*.policy-input.json
+*.review.json
+*.review.json.*
+*.rego.coverage
+opa_windows_amd64.exe
+opa_linux_amd64_static
+opa.exe
 *.plan.json
+*.plan.json.*
 *.recommendation.json
 *.proposed.yaml
 *.patch

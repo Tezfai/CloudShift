@@ -1,0 +1,68 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: SANDBOX
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: SANDBOX
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments"]
+  matchConditions:
+    - name: this-preview-only
+      expression: "request.namespace == 'SANDBOX'"
+  validations:
+    - expression: "request.dryRun == true && object.metadata.name == 'invoice'"
+      message: CloudShift only permits invoice dry runs
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: SANDBOX
+spec:
+  policyName: SANDBOX
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: SANDBOX
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: preview
+  namespace: SANDBOX
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: preview
+  namespace: SANDBOX
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: preview
+  namespace: SANDBOX
+subjects:
+  - kind: ServiceAccount
+    name: preview
+    namespace: SANDBOX
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: preview

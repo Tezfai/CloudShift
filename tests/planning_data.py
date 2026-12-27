@@ -19,9 +19,33 @@ from cloudshift.inventory import Cluster, Scan, project
 from cloudshift.inventory_store import StoredWorkload
 from cloudshift.opencost import CostSnapshot, Target, Window, allocation_query, metric_checks
 from cloudshift.planner import Host, PlanningEvidence
-from cloudshift.pricing import LOCAL_RATES, price, prorate
+from cloudshift.pricing import LOCAL_RATES, Charges, price, prorate
 from cloudshift.prometheus import Series
 from cloudshift.sizing import MIB
+
+
+def fixture_spec() -> dict[str, object]:
+    resources = {
+        "requests": {"cpu": "500m", "memory": "256Mi"},
+        "limits": {"cpu": "1", "memory": "512Mi"},
+    }
+    return {
+        "replicas": 1,
+        "template": {
+            "metadata": {},
+            "spec": {
+                "automountServiceAccountToken": False,
+                "containers": [
+                    {
+                        "name": "invoice",
+                        "image": "cloudshift.local/invoice:v2",
+                        "securityContext": {"allowPrivilegeEscalation": False},
+                        "resources": resources,
+                    }
+                ],
+            },
+        },
+    }
 
 
 def example(*, reset: bool = False) -> tuple[Scan, StoredWorkload, PlanningEvidence]:
@@ -30,10 +54,6 @@ def example(*, reset: bool = False) -> tuple[Scan, StoredWorkload, PlanningEvide
     end = datetime.fromtimestamp(stamp, UTC)
     now = end + timedelta(seconds=15)
     cluster = Cluster(id=uuid4(), name="cloudshift-0123456789ab")
-    resources = {
-        "requests": {"cpu": "500m", "memory": "256Mi"},
-        "limits": {"cpu": "1", "memory": "512Mi"},
-    }
     obj = {
         "metadata": {
             "name": "invoice",
@@ -42,12 +62,7 @@ def example(*, reset: bool = False) -> tuple[Scan, StoredWorkload, PlanningEvide
             "generation": 1,
             "resourceVersion": "v1",
         },
-        "spec": {
-            "template": {
-                "metadata": {},
-                "spec": {"containers": [{"name": "invoice", "resources": resources}]},
-            }
-        },
+        "spec": fixture_spec(),
         "status": {
             "observedGeneration": 1,
             "replicas": 1,
@@ -97,14 +112,20 @@ def example(*, reset: bool = False) -> tuple[Scan, StoredWorkload, PlanningEvide
         times = [end - offset for offset in range(118, 0, -5)]
         key = next(k for k, v in raw.items() if expression == v + "[120s]")
         points = [(t, 1.0) for t in times]
-        if key == "latency":
-            return [Series(metric={"le": str(bound)}, values=points) for bound in LATENCY_BOUNDS]
+        if key in ("requests", "latency"):
+            points = [(t, 40.0 * (i + 1)) for i, t in enumerate(times)]
+            if key == "latency":
+                return [
+                    Series(metric={"le": str(bound)}, values=points) for bound in LATENCY_BOUNDS
+                ]
         if key == "cpu":
             points = [(t, i * 0.5) for i, t in enumerate(times)]
             if reset:
                 points[-1] = (times[-1], 0.0)
         elif key == "last_seen":
             points = [(t, t) for t in times]
+        elif key.endswith(("_request", "_limit")):
+            points = [(t, values[key]) for t in times]
         elif key in ("restarts", "memory"):
             points = [(t, 0.0 if key == "restarts" else float(40 * MIB)) for t in times]
         return [Series(metric={}, values=points)]
@@ -117,6 +138,7 @@ def example(*, reset: bool = False) -> tuple[Scan, StoredWorkload, PlanningEvide
         obs = collect(client, identity, stamp, seconds=120)
     hourly = price(Decimal("0.5"), Decimal(256 * MIB))
     total = prorate(hourly, 120)
+    reported = Charges(cpu=Decimal("0.00052"), memory=Decimal("0.00003"), total=Decimal("0.00055"))
     checks = metric_checks(cluster.name + "-worker", Decimal("0.5"), Decimal(256 * MIB))
     cost = CostSnapshot(
         collected_at=now,
@@ -136,8 +158,8 @@ def example(*, reset: bool = False) -> tuple[Scan, StoredWorkload, PlanningEvide
         allocated_byte_hours=Decimal("8947848.53333"),
         hourly_request_estimate=hourly,
         window_request_estimate=total,
-        workload_allocation_cost=total,
-        allocation_minus_request_usd=Decimal(0),
+        workload_allocation_cost=reported,
+        allocation_minus_request_usd=reported.total - total.total,
         allocation_query=allocation_query(stamp),
         coverage={
             k: obs.coverage["cpu_request"].model_copy(

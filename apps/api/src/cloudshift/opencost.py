@@ -1,5 +1,6 @@
 """Validate and reconcile one local invoice allocation against independent telemetry."""
 
+import json
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -7,7 +8,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 import httpx2
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from cloudshift.evidence import Coverage, coverage
 from cloudshift.pricing import GIB, LOCAL_RATES, Charges, RateCard, price, prorate
@@ -18,6 +19,7 @@ SECONDS = 120
 RESOLUTION = 60
 # OpenCost 1.122 encodes costs and resource hours to five decimal places.
 HALF_UNIT = Decimal("0.000005")
+HOURS = Decimal(SECONDS) / 3600
 Quantity = Annotated[Decimal, Field(ge=0, le=10**18, allow_inf_nan=False)]
 
 
@@ -110,10 +112,21 @@ def allocation_query(end: int) -> dict[str, str]:
     }
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate field in OpenCost response")
+    return result
+
+
 def fetch(client: httpx2.Client, params: dict[str, str]) -> Allocation:
     body = read(client, "OpenCost", "allocation", params)
     try:
-        response = Response.model_validate_json(body)
+        # Decode decimals directly. A float can lose an entire five-place wire unit
+        # when byte-hours become large.
+        response = Response.model_validate(
+            json.loads(body, parse_float=Decimal, object_pairs_hook=_unique_fields)
+        )
         if response.warnings or response.error:
             raise IncompleteAllocation("Partial OpenCost response")
         matches = [
@@ -125,7 +138,7 @@ def fetch(client: httpx2.Client, params: dict[str, str]) -> Allocation:
             raise IncompleteAllocation("Expected one invoice allocation")
         key, value = matches[0]
         row = Allocation.model_validate(value)
-    except ValidationError:
+    except (ValueError, RecursionError, ArithmeticError):
         raise IncompleteAllocation("Invalid OpenCost response") from None
     target = row.properties
     expected = "/".join(
@@ -192,6 +205,58 @@ def verify_metrics(
     return identifiers.pop(), results
 
 
+def _allocation_matches(
+    request_cores: Decimal,
+    request_bytes: Decimal,
+    core_hours: Decimal,
+    byte_hours: Decimal,
+    observed: Charges,
+) -> bool:
+    """Check the allocation floor and reconcile three independently rounded wire charges."""
+    if (
+        request_cores <= 0
+        or request_bytes <= 0
+        or core_hours <= 0
+        or byte_hours <= 0
+        or observed.total <= 0
+        or core_hours + HALF_UNIT < request_cores * HOURS
+        or byte_hours + HALF_UNIT < request_bytes * HOURS
+    ):
+        return False
+    expected = price(core_hours, byte_hours)
+    # Both the resource hours and their resulting charge are rounded. The total
+    # gets one output rounding allowance, independent of the rounded components.
+    cpu_input_error = HALF_UNIT * LOCAL_RATES.per_core_hour
+    ram_input_error = HALF_UNIT * LOCAL_RATES.per_gib_hour / GIB
+    return (
+        abs(observed.cpu - expected.cpu) <= HALF_UNIT + cpu_input_error
+        and abs(observed.memory - expected.memory) <= HALF_UNIT + ram_input_error
+        and abs(observed.total - expected.total) <= HALF_UNIT + cpu_input_error + ram_input_error
+    )
+
+
+def costs_reconcile(cost: CostSnapshot) -> bool:
+    """Recheck stored evidence against the same pricing rules as a live allocation."""
+    if cost.rates != LOCAL_RATES:
+        return False
+    memory = Decimal(cost.request_bytes)
+    if not _allocation_matches(
+        cost.request_cores,
+        memory,
+        cost.allocated_core_hours,
+        cost.allocated_byte_hours,
+        cost.workload_allocation_cost,
+    ):
+        return False
+    hourly = price(cost.request_cores, memory)
+    window = prorate(hourly, SECONDS)
+    return (
+        cost.hourly_request_estimate == hourly
+        and cost.window_request_estimate == window
+        and cost.allocation_minus_request_usd == cost.workload_allocation_cost.total - window.total
+    )
+
+
 def reconcile(row: Allocation, end: int) -> Charges:
     """Check the observed resource hours before comparing independently rounded charges."""
     start = datetime.fromtimestamp(end - SECONDS, UTC)
@@ -203,28 +268,24 @@ def reconcile(row: Allocation, end: int) -> Charges:
         or row.minutes * 60 != SECONDS
     ):
         raise IncompleteAllocation("OpenCost window incomplete or misaligned")
-    hours = Decimal(SECONDS) / 3600
     if (
-        not row.cpuCoreRequestAverage
-        or not row.ramByteRequestAverage
-        or row.ramByteRequestAverage != int(row.ramByteRequestAverage)
+        row.ramByteRequestAverage != int(row.ramByteRequestAverage)
         or row.cpuCores < row.cpuCoreRequestAverage
         or row.ramBytes < row.ramByteRequestAverage
-        or abs(row.cpuCores * hours - row.cpuCoreHours) > HALF_UNIT * (1 + hours)
-        or abs(row.ramBytes * hours - row.ramByteHours) > HALF_UNIT * (1 + hours)
+        or abs(row.cpuCores * HOURS - row.cpuCoreHours) > HALF_UNIT * (1 + HOURS)
+        or abs(row.ramBytes * HOURS - row.ramByteHours) > HALF_UNIT * (1 + HOURS)
     ):
         raise IncompleteAllocation("Invalid resource allocation")
-    expected = price(row.cpuCoreHours, row.ramByteHours)
-    # Both the hours and their resulting charge are rounded on the wire.
-    cpu_error = HALF_UNIT * (1 + LOCAL_RATES.per_core_hour)
-    ram_error = HALF_UNIT * (1 + LOCAL_RATES.per_gib_hour / GIB)
-    if (
-        abs(row.cpuCost - expected.cpu) > cpu_error
-        or abs(row.ramCost - expected.memory) > ram_error
-        or abs(row.totalCost - expected.total) > cpu_error + ram_error - HALF_UNIT
+    observed = Charges(cpu=row.cpuCost, memory=row.ramCost, total=row.totalCost)
+    if not _allocation_matches(
+        row.cpuCoreRequestAverage,
+        row.ramByteRequestAverage,
+        row.cpuCoreHours,
+        row.ramByteHours,
+        observed,
     ):
         raise IncompleteAllocation("Allocation does not reconcile with synthetic rates")
-    return Charges(cpu=row.cpuCost, memory=row.ramCost, total=row.totalCost)
+    return observed
 
 
 def snapshot(opencost: httpx2.Client, prometheus: httpx2.Client) -> CostSnapshot:

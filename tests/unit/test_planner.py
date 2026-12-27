@@ -2,10 +2,15 @@
 
 from datetime import timedelta
 from decimal import Decimal
+from statistics import fmean
+from unittest.mock import call, patch
 from uuid import uuid4
 
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import HttpUrl, ValidationError
+from scripts import plan
 from scripts.plan import Review, Worker, capacity
 from tests.planning_data import example
 
@@ -15,11 +20,13 @@ from cloudshift.inventory import Autoscaler, ResourceTarget
 from cloudshift.main import create_app
 from cloudshift.planner import MAX_AGE, analyze, request_diff
 from cloudshift.pricing import LOCAL_RATES
+from cloudshift.services import QueryError
 from cloudshift.sizing import (
     MIB,
     POLICIES,
     Requests,
     compare,
+    percentile,
     project_scaling,
     size,
 )
@@ -34,6 +41,7 @@ def test_stable_analysis_is_reproducible_and_traceable() -> None:
     assert result.resource_version == "v1" and result.deployment_uid == item.deployment_uid
     assert result.derivation and result.derivation.cpu_percentile_m == 100
     assert result.derivation.cpu_sample_count == 23 and result.derivation.memory_sample_count == 24
+    assert result.derivation.cpu_binding == result.derivation.memory_binding == "reduction_cap"
     candidate = result.candidate
     assert candidate
     assert candidate.diff.splitlines() == [
@@ -62,6 +70,20 @@ def test_calculator_uses_all_replicas_and_gib_without_rounding_hourly_cost() -> 
     assert estimate.potential_reduction_pct == Decimal("48.57")
     with pytest.raises(ValueError):
         compare(before, before, 3, LOCAL_RATES)
+    with pytest.raises(ValueError):
+        compare(before, Requests(cpu_millicores=250, memory_bytes=513 * MIB), 3, LOCAL_RATES)
+
+
+def test_sizing_validates_percentile_bounds_and_nonempty_samples() -> None:
+    assert percentile([45, 30, 15, 60], 50) == 30
+    with pytest.raises(ValueError):
+        percentile([], 95)
+    with pytest.raises(ValueError):
+        percentile([12], 0)
+    policy = POLICIES["stable"]
+    for key in ("cpu_percentile", "memory_percentile", "max_reduction_pct"):
+        with pytest.raises(ValidationError):
+            type(policy).model_validate({**policy.model_dump(), key: 101})
 
 
 def test_historical_replay_detects_input_or_scan_mismatch() -> None:
@@ -70,6 +92,13 @@ def test_historical_replay_detects_input_or_scan_mismatch() -> None:
     saved = Review(reviewed_at=scan.collected_at, workload=item, evidence=data, decision=decision)
     report = Review.model_validate_json(saved.model_dump_json())
     report.verify(scan.id)
+    legacy = saved.model_dump(mode="json")
+    del legacy["decision"]["derivation"]["cpu_binding"]
+    del legacy["decision"]["derivation"]["memory_binding"]
+    Review.model_validate(legacy).verify(scan.id)
+    legacy["decision"]["derivation"]["cpu_binding"] = "floor"
+    with pytest.raises(RuntimeError, match="does not reproduce"):
+        Review.model_validate(legacy).verify(scan.id)
     with pytest.raises(RuntimeError, match="does not reproduce"):
         report.verify(uuid4())
     report.evidence.traffic.completed -= 1
@@ -84,12 +113,13 @@ def test_single_spike_survives_percentile_and_rounding() -> None:
     )
     proposed, stats = size(current, observations, POLICIES["stable"])
     assert stats.cpu_percentile_m == 10 and stats.memory_percentile_bytes == 10 * MIB
+    assert stats.cpu_binding == stats.memory_binding == "peak"
     assert proposed == Requests(cpu_millicores=360, memory_bytes=192 * MIB)
     tiny = Requests(cpu_millicores=80, memory_bytes=80 * MIB)
     samples = UsageSamples(cpu_millicores=[0.5], memory_bytes=[1024.0])
-    assert size(tiny, samples, POLICIES["batch"])[0] == Requests(
-        cpu_millicores=50, memory_bytes=64 * MIB
-    )
+    lower, stats = size(tiny, samples, POLICIES["batch"])
+    assert lower == Requests(cpu_millicores=50, memory_bytes=64 * MIB)
+    assert stats.cpu_binding == stats.memory_binding == "floor"
 
 
 def test_bursty_policy_and_minimal_diff() -> None:
@@ -97,6 +127,7 @@ def test_bursty_policy_and_minimal_diff() -> None:
     usage = data.observation.usage
     assert usage
     usage.cpu_millicores[-1] = 320
+    data.observation.measurements["cpu_usage"].value = fmean(usage.cpu_millicores) / 1000
     stable = analyze(item, data, "stable", scan.collected_at).candidate
     burst = analyze(item, data, "bursty", scan.collected_at).candidate
     assert stable and stable.proposed.cpu_millicores == 320
@@ -130,6 +161,7 @@ def test_hpa_sensitivity_rejects_hidden_scale_out_and_unknown_metrics() -> None:
     usage = data.observation.usage
     assert usage
     usage.cpu_millicores = [200.0] * 23
+    data.observation.measurements["cpu_usage"].value = 0.2
     current = Requests(cpu_millicores=500, memory_bytes=256 * MIB)
     proposed = Requests(cpu_millicores=250, memory_bytes=128 * MIB)
     (check,) = project_scaling(hpa, "invoice", 1, usage, current, proposed)
@@ -137,12 +169,25 @@ def test_hpa_sensitivity_rejects_hidden_scale_out_and_unknown_metrics() -> None:
     assert check.projected_replicas == 2
     result = analyze(item, data, "stable", scan.collected_at)
     assert result.candidate is None and result.reasons == ["autoscaler_present"]
+    assert result.derivation and result.derivation.cpu_binding == "percentile_headroom"
     assert result.scaling_checks[0].projected_replicas == 2
     hpa.resource_targets.clear()
     hpa.metric_types[:] = ["External"]
     blocked = analyze(item, data, "stable", scan.collected_at)
     assert not blocked.candidate and not blocked.scaling_checks
     assert blocked.reasons == ["autoscaler_present"]
+
+
+def test_autoscaler_peak_pressure_is_visible_even_when_mean_would_not_scale() -> None:
+    hpa = autoscaler()
+    usage = UsageSamples(cpu_millicores=[25] * 22 + [500], memory_bytes=[100 * MIB])
+    current = Requests(cpu_millicores=500, memory_bytes=256 * MIB)
+    proposed = Requests(cpu_millicores=250, memory_bytes=128 * MIB)
+    (check,) = project_scaling(hpa, "invoice", 1, usage, current, proposed)
+    assert check.autoscaler_name == hpa.name
+    assert check.unconstrained_replicas == check.projected_replicas == 1
+    assert check.proposed_peak_utilization_pct == 200
+    assert check.unconstrained_peak_replicas == check.projected_peak_replicas == 4
 
 
 def test_container_targets_only_apply_to_matching_container_and_respect_max() -> None:
@@ -158,13 +203,15 @@ def test_container_targets_only_apply_to_matching_container_and_respect_max() ->
     proposed = Requests(cpu_millicores=250, memory_bytes=128 * MIB)
     (check,) = project_scaling(hpa, "invoice", 1, usage, current, proposed)
     assert check.resource == "memory" and check.projected_replicas == 5
+    assert check.unconstrained_replicas == check.unconstrained_peak_replicas == 8
+    assert check.projected_peak_replicas == hpa.max_replicas
 
 
 def test_missing_unknown_expired_and_changed_version_all_abstain() -> None:
     scan, item, data = example()
     assert analyze(item, None, "stable", scan.collected_at).reasons == ["missing_evidence"]
     assert analyze(item, data, "unknown", scan.collected_at).reasons == ["unknown_profile"]
-    stale = analyze(item, data, "stable", scan.collected_at + MAX_AGE)
+    stale = analyze(item, data, "stable", data.observation.window_end + MAX_AGE)
     assert not stale.candidate and "stale_or_misaligned_window" in stale.reasons
     for update in (
         {"resource_version": "v2"},
@@ -176,15 +223,20 @@ def test_missing_unknown_expired_and_changed_version_all_abstain() -> None:
         assert not result.candidate and "workload_changed" in result.reasons
 
 
-@pytest.mark.parametrize("case", ["reset", "memory_gap", "cpu_gap", "stale_sample", "query"])
+@pytest.mark.parametrize(
+    "case", ["reset", "memory_gap", "oversized_memory", "cpu_gap", "stale_sample", "query"]
+)
 def test_invalid_samples_are_reported(case: str) -> None:
     scan, item, data = example(reset=case == "reset")
     obs = data.observation
     if case == "reset":
-        assert obs.usage is None and "cpu:invalid_delta" in obs.issues
+        assert obs.usage is None and "cpu:counter_reset" in obs.issues
     elif case == "memory_gap":
         assert obs.usage
         obs.usage.memory_bytes.pop()
+    elif case == "oversized_memory":
+        assert obs.usage
+        obs.usage.memory_bytes = [1e308] * 24
     elif case == "cpu_gap":
         obs.coverage["cpu"].sample_count -= 1
     elif case == "stale_sample":
@@ -204,6 +256,9 @@ def test_invalid_samples_are_reported(case: str) -> None:
         ("throughput", 1.0, "unhealthy_baseline"),
         ("cpu_usage", 0.51, "unhealthy_baseline"),
         ("memory_working_set", 260 * MIB, "unhealthy_baseline"),
+        ("cpu_usage", 0.4, "inconsistent_usage"),
+        ("cpu_usage", 0.01, "inconsistent_usage"),
+        ("memory_working_set", 220 * MIB, "inconsistent_usage"),
         ("latency_p99", None, "invalid_measurement"),
         ("cpu_request", 0.25, "resource_mismatch"),
         ("cpu_limit", 0.75, "resource_mismatch"),
@@ -218,7 +273,7 @@ def test_unhealthy_or_inconsistent_metrics(key: str, value: float | None, reason
 
 
 @pytest.mark.parametrize(
-    "case", ["missing", "rate", "gap", "time", "pod", "request", "query", "cost"]
+    "case", ["missing", "rate", "gap", "time", "pod", "request", "query", "cost", "allocation"]
 )
 def test_evidence_must_have_consistent_prices(case: str) -> None:
     scan, item, data = example()
@@ -238,6 +293,8 @@ def test_evidence_must_have_consistent_prices(case: str) -> None:
         cost.request_bytes += 1
     elif case == "query":
         cost.coverage["cpu_rate"].query = cost.coverage["memory_rate"].query
+    elif case == "allocation":
+        cost.allocated_core_hours *= 2
     else:
         cost.allocation_minus_request_usd += Decimal("0.0001")
     result = analyze(item, data, "stable", scan.collected_at)
@@ -278,6 +335,8 @@ def test_excessive_peaks_and_insufficient_headroom(case: str) -> None:
         reason = "no_safe_reduction"
         usage.cpu_millicores = [450.0] * 23
         usage.memory_bytes = [250.0 * MIB] * 24
+    data.observation.measurements["cpu_usage"].value = fmean(usage.cpu_millicores) / 1000
+    data.observation.measurements["memory_working_set"].value = fmean(usage.memory_bytes)
     result = analyze(item, data, "stable", scan.collected_at)
     assert not result.candidate and reason in result.reasons
 
@@ -289,6 +348,8 @@ def test_excessive_peaks_and_insufficient_headroom(case: str) -> None:
         ("wrong_namespace", "unsupported_workload"),
         ("replicas", "unstable_or_unsupported_replicas"),
         ("missing_request", "invalid_resources"),
+        ("below_floor", "invalid_resources"),
+        ("partial_mib", "invalid_resources"),
         ("changed", "workload_changed"),
         ("restart", "workload_changed"),
     ],
@@ -302,9 +363,10 @@ def test_requires_a_single_stable_fully_specified_workload(case: str, reason: st
         item = item.model_copy(
             update={"details": item.details.model_copy(update={"ready_replicas": 0})}
         )
-    elif case == "missing_request":
+    elif case in ("missing_request", "below_floor", "partial_mib"):
+        memory = {"missing_request": None, "below_floor": 32 * MIB, "partial_mib": 256 * MIB - 1}
         item.details.containers[0] = app.model_copy(
-            update={"requests": app.requests.model_copy(update={"memory_bytes": None})}
+            update={"requests": app.requests.model_copy(update={"memory_bytes": memory[case]})}
         )
     elif case == "changed":
         data = data.model_copy(update={"workload_changed": True})
@@ -314,6 +376,51 @@ def test_requires_a_single_stable_fully_specified_workload(case: str, reason: st
         item = item.model_copy(update={"namespace": "other"})
     result = analyze(item, data, "stable", scan.collected_at)
     assert not result.candidate and reason in result.reasons
+
+
+@pytest.mark.parametrize("case", ["valid", "unpriced", "scope_changed"])
+def test_collection_uses_one_cost_response_and_does_not_mix_clusters(case: str) -> None:
+    scan, item, data = example()
+    name = scan.cluster.name
+    after = scan
+    if case == "scope_changed":
+        after = scan.model_copy(update={"cluster": scan.cluster.model_copy(update={"id": uuid4()})})
+    endpoints = Settings(
+        prometheus_url=HttpUrl("http://metrics.test"), opencost_url=HttpUrl("http://cost.test")
+    )
+    with (
+        httpx2.Client(trust_env=False) as client,
+        patch("scripts.plan.time") as clock,
+        patch("scripts.cost.wait_for_prices"),
+        patch("scripts.inventory.collect", side_effect=[scan, after]) as read_inventory,
+        patch("scripts.observe.identity", return_value=data.observation.workload),
+        patch("scripts.observe.drive", return_value=data.traffic) as drive,
+        patch(
+            "scripts.plan.worker", side_effect=[Worker(0, 0, 0.4, True), Worker(10, 8, 0.4, True)]
+        ),
+        patch("cloudshift.evidence.collect", return_value=data.observation) as observe,
+        patch("cloudshift.main.snapshot", return_value=data.cost) as price_window,
+    ):
+        clock.time.return_value = data.observation.window_start.timestamp() - 30
+        if case == "unpriced":
+            price_window.side_effect = QueryError("service unavailable")
+        if case == "scope_changed":
+            with pytest.raises(RuntimeError, match="scope changed"):
+                plan.collect(name, client, endpoints)
+            return
+        stored, observed = plan.collect(name, client, endpoints)
+    assert read_inventory.call_args_list == [call(name), call(name, bootstrap=False)]
+    drive.assert_called_once_with(name, extended=True)
+    observe.assert_called_once_with(
+        client, data.observation.workload, data.observation.window_end.timestamp(), seconds=120
+    )
+    price_window.assert_called_once()
+    assert stored == scan
+    decision = analyze(item, observed, "stable", scan.collected_at)
+    if case == "unpriced":
+        assert observed.cost is None and decision.reasons == ["unverified_cost"]
+    else:
+        assert observed.cost == data.cost and decision.status == "proposed"
 
 
 def test_worker_pressure_uses_deltas_and_preserves_a_failed_initial_check() -> None:

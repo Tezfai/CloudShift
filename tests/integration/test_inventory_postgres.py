@@ -1,6 +1,7 @@
 """Exercise the inventory migration, limited roles, rollbacks and API against PostgreSQL."""
 
 from datetime import timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg
@@ -38,19 +39,22 @@ def config() -> InventorySettings:
     return settings
 
 
-def sample() -> Scan:
-    cluster = Cluster(id=uuid4(), name="example")
-    deployment = {
-        "metadata": {
-            "name": "invoice",
-            "namespace": "test",
-            "resourceVersion": "v1",
-            "uid": str(uuid4()),
-            "generation": 1,
-        },
-        "spec": {"template": {"metadata": {}, "spec": {"containers": [{"name": "invoice"}]}}},
-    }
-    return Scan(cluster=cluster, namespace="test", workloads=[project(cluster, deployment, [], [])])
+def sample(*, cluster: Cluster | None = None, namespace: str = "test", count: int = 1) -> Scan:
+    cluster = cluster or Cluster(id=uuid4(), name="example")
+    workloads = []
+    for n in range(count):
+        deployment = {
+            "metadata": {
+                "name": f"invoice-{n}" if n else "invoice",
+                "namespace": namespace,
+                "resourceVersion": "v1",
+                "uid": str(uuid4()),
+                "generation": 1,
+            },
+            "spec": {"template": {"metadata": {}, "spec": {"containers": [{"name": "invoice"}]}}},
+        }
+        workloads.append(project(cluster, deployment, [], []))
+    return Scan(cluster=cluster, namespace=namespace, workloads=workloads)
 
 
 def test_inventory_is_append_only_and_api_cannot_write(config: InventorySettings) -> None:
@@ -127,6 +131,74 @@ def test_error_rolls_back_whole_scan(config: InventorySettings) -> None:
     with TestClient(create_app(Settings())) as api:
         assert api.get(f"/api/clusters/{scan.cluster.id}/workloads").status_code == 404
     assert save(config.inventory_database_url, scan)
+
+
+def test_inventory_statement_count_stays_flat(config: InventorySettings) -> None:
+    """Count application statements, excluding connection and transaction control."""
+    execute = psycopg.Connection.execute
+    counts = []
+    for size in (1, 64):
+        with patch.object(psycopg.Connection, "execute", autospec=True, side_effect=execute) as sql:
+            assert save(config.inventory_database_url, sample(count=size))
+        counts.append(sql.call_count)
+    assert 0 < counts[0] == counts[1] <= 5
+
+
+def test_batch_write_rejects_identity_conflict_without_partial_versions(
+    config: InventorySettings,
+) -> None:
+    writer = config.inventory_database_url
+    first = sample(count=64)
+    assert save(writer, first)
+    assert not save(writer, first)
+    records = first.workloads.copy()
+    records[-1] = records[-1].model_copy(update={"name": "renamed"})
+    conflict = first.model_copy(
+        update={
+            "id": uuid4(),
+            "workloads": records,
+            "collected_at": first.collected_at + timedelta(seconds=1),
+        }
+    )
+    with pytest.raises(InventoryConflict, match="identity"):
+        save(writer, conflict)
+    with TestClient(create_app(Settings())) as api:
+        listing = api.get(f"/api/clusters/{first.cluster.id}/workloads").json()
+        assert {row["scan_id"] for row in listing} == {str(first.id)}
+        assert {row["id"] for row in listing} == {str(w.id) for w in first.workloads}
+    records[-1] = first.workloads[-1]
+    # The failed write left neither its header nor the 63 otherwise valid rows behind.
+    assert save(writer, conflict.model_copy(update={"workloads": records}))
+
+
+def test_inventory_and_planning_agree_on_latest_scope_even_for_late_arrivals(
+    config: InventorySettings,
+) -> None:
+    writer = config.inventory_database_url
+    scan, item, bundle = example()
+    earlier, later = sorted([uuid4(), uuid4()])
+    retired = scan.model_copy(update={"id": later, "workloads": []})
+    late_arrival = scan.model_copy(update={"id": earlier})
+    another = sample(cluster=scan.cluster, namespace="other")
+    unrelated = sample(namespace=scan.namespace)
+    # The tie-breaker must be identical even when insertion order disagrees.
+    for record in (retired, late_arrival, another, unrelated):
+        assert save(writer, record)
+    assert save_evidence(writer, bundle.model_copy(update={"scan_id": earlier}))
+    listing = f"/api/clusters/{scan.cluster.id}/workloads"
+    base = f"/api/workloads/{item.id}"
+    with TestClient(create_app(Settings())) as api:
+        assert [w["id"] for w in api.get(listing).json()] == [str(another.workloads[0].id)]
+        assert api.get(base).status_code == 404
+        assert api.get(base + "/evidence").status_code == 404
+        assert api.post(base + "/analyze", json={"profile": "stable"}).status_code == 404
+        assert api.get(base + "/versions").json()[0]["scan_id"] == str(earlier)
+        replacement = sample(cluster=scan.cluster, namespace=scan.namespace)
+        assert save(writer, replacement)
+        assert api.get(base).status_code == 404
+        current = f"/api/workloads/{replacement.workloads[0].id}"
+        assert api.get(current).json()["name"] == item.name
+        assert api.get(current + "/evidence").status_code == 404
 
 
 def test_plan_uses_only_evidence_from_latest_scan(config: InventorySettings) -> None:

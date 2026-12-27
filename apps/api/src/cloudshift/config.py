@@ -2,7 +2,7 @@
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
-from pydantic import SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from cloudshift.services import ServiceUrl
@@ -50,4 +50,31 @@ class InventorySettings(Settings):
     @classmethod
     def validate_writer(cls, value: SecretStr) -> SecretStr:
         cls.validate_database_url(value)
+        return value
+
+
+class ReviewSettings(Settings):
+    """Configuration for the isolated approval process only."""
+
+    approval_database_url: SecretStr
+    approval_reviewer: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+    approval_token: SecretStr
+
+    @field_validator("approval_database_url")
+    @classmethod
+    def validate_review_url(cls, value: SecretStr) -> SecretStr:
+        cls.validate_database_url(value)
+        return value
+
+    @field_validator("approval_token")
+    @classmethod
+    def validate_review_token(cls, value: SecretStr) -> SecretStr:
+        token = value.get_secret_value()
+        if (
+            not 32 <= len(token) <= 256
+            or not token.isascii()
+            or not token.isprintable()
+            or " " in token
+        ):
+            raise ValueError("Use a private random bearer token of 32 to 256 ASCII characters")
         return value

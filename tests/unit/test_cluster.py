@@ -1,11 +1,12 @@
 import json
+import secrets
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from benchmarks.workloads.invoice.invoice import calculate_invoice
-from scripts import cluster
+from scripts import cluster, with_postgres
 
 
 def test_invoice_is_deterministic_and_discounts_only_bulk_lines() -> None:
@@ -20,6 +21,76 @@ def test_refuse_remote_docker_before_creating_anything(monkeypatch: pytest.Monke
     with patch.object(cluster, "run") as run, pytest.raises(SystemExit, match="local Docker"):
         cluster.preflight()
     run.assert_not_called()
+
+
+def test_remote_docker_context_blocks_even_disposable_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
+    monkeypatch.setenv("DOCKER_CONTEXT", "remote")
+    with (
+        patch.object(cluster, "run", return_value="ssh://remote.example"),
+        patch.object(subprocess, "run") as run,
+        pytest.raises(SystemExit, match="local Docker"),
+    ):
+        with_postgres.main(["pytest"])
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("module", "action", "writer", "reviewer", "interactive"),
+    [
+        ("uvicorn", "app", False, False, False),
+        ("scripts.plan", "smoke", True, False, False),
+        ("scripts.safety", "smoke", True, True, False),
+        ("scripts.safety", "serve", True, True, True),
+    ],
+)
+def test_disposable_process_credentials_are_scoped(
+    monkeypatch: pytest.MonkeyPatch,
+    module: str,
+    action: str,
+    writer: bool,
+    reviewer: bool,
+    interactive: bool,
+) -> None:
+    marker = secrets.token_urlsafe(32)
+    for key in (
+        "DATABASE_URL",
+        "INVENTORY_DATABASE_URL",
+        "APPROVAL_DATABASE_URL",
+        "APPROVAL_TOKEN",
+        "APPROVAL_REVIEWER",
+        "OPENAI_API_KEY",
+        "LANGSMITH_API_KEY",
+        "KUBECONFIG",
+        "COMPOSE_ENV_FILES",
+        "PGPASSWORD",
+        "CLOUDSHIFT_PG_ADMIN_PASSWORD",
+    ):
+        monkeypatch.setenv(key, marker)
+    with (
+        patch.object(cluster, "require_local_docker"),
+        patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run,
+        patch.object(subprocess, "Popen") as launch,
+        patch.object(subprocess, "check_output", return_value="127.0.0.1:5432"),
+    ):
+        child = launch.return_value.__enter__.return_value
+        child.wait.side_effect = [KeyboardInterrupt(), 0] if interactive else [0]
+        assert with_postgres.main([module, action]) == 0
+    child.kill.assert_not_called()
+    if interactive:
+        child.wait.assert_called_with(timeout=150)
+    up, down = (call.kwargs["env"] for call in run.call_args_list)
+    process = launch.call_args.kwargs["env"]
+    assert up == down and up["COMPOSE_DISABLE_ENV_FILE"] == "1"
+    assert marker not in up.values()
+    assert process["DATABASE_URL"].startswith("postgresql://cloudshift_api:")
+    assert ("INVENTORY_DATABASE_URL" in process) is writer
+    assert ("APPROVAL_DATABASE_URL" in process) is reviewer
+    assert not any(key.startswith("CLOUDSHIFT_PG_") for key in process)
+    forwarded = {key for key, value in process.items() if value == marker}
+    assert forwarded == ({"APPROVAL_REVIEWER", "APPROVAL_TOKEN"} if interactive else set())
 
 
 def test_kubectl_always_names_the_isolated_config_and_context(

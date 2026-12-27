@@ -1,5 +1,6 @@
 """Synthetic OpenCost/Prometheus contracts. The kind smoke command exercises live services."""
 
+import json
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -16,8 +17,10 @@ from cloudshift.config import Settings
 from cloudshift.main import create_app
 from cloudshift.opencost import (
     Allocation,
+    CostSnapshot,
     IncompleteAllocation,
     allocation_query,
+    costs_reconcile,
     fetch,
     reconcile,
     snapshot,
@@ -138,6 +141,86 @@ def test_allocation_can_exceed_requests_when_use_is_higher() -> None:
     data.update(cpuCores=0.75, cpuCoreHours=0.025, cpuCost=0.00078, totalCost=0.00081)
     charges = reconcile(Allocation.model_validate(data), 600)
     assert charges.total == Decimal("0.00081")
+
+
+def stored_cost(**fields: object) -> CostSnapshot:
+    now = int(time.time())
+    end = (now - 10) // 60 * 60
+    row = {**invoice(end), **fields}
+    with (
+        allocation_client({"code": 200, "data": [{KEY: row}]}) as oc,
+        metrics_client(end) as prom,
+        patch("cloudshift.opencost.time.time", return_value=now),
+    ):
+        return snapshot(oc, prom)
+
+
+def test_stored_cost_retains_independent_rounding_and_usage_above_requests() -> None:
+    cost = stored_cost(cpuCores=0.5166, cpuCoreHours=0.01722, cpuCost=0.00053, totalCost=0.00057)
+    observed = cost.workload_allocation_cost
+    assert observed.cpu + observed.memory != observed.total
+    assert cost.allocation_minus_request_usd == Decimal("0.00002")
+    assert costs_reconcile(CostSnapshot.model_validate_json(cost.model_dump_json()))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("allocated_core_hours", Decimal("0.01666")),
+        ("allocated_byte_hours", Decimal("8947847.53333")),
+        ("allocated_core_hours", Decimal("0.1")),
+        ("allocated_byte_hours", Decimal("17895697.06667")),
+        ("allocation_minus_request_usd", Decimal("0.00001")),
+    ],
+)
+def test_stored_resource_hours_and_delta_must_reconcile(field: str, value: Decimal) -> None:
+    cost = stored_cost()
+    assert costs_reconcile(cost)
+    assert not costs_reconcile(cost.model_copy(update={field: value}))
+
+
+def test_stored_charge_swaps_and_invented_totals_do_not_reconcile() -> None:
+    cost = stored_cost()
+    original = cost.workload_allocation_cost
+    swapped = original.model_copy(update={"cpu": original.memory, "memory": original.cpu})
+    assert not costs_reconcile(cost.model_copy(update={"workload_allocation_cost": swapped}))
+    inflated = original.model_copy(update={"total": original.total + Decimal("0.001")})
+    assert not costs_reconcile(
+        cost.model_copy(
+            update={
+                "workload_allocation_cost": inflated,
+                "allocation_minus_request_usd": Decimal("0.001"),
+            }
+        )
+    )
+
+
+def test_stored_request_components_and_local_rates_are_verified() -> None:
+    cost = stored_cost()
+    for field in ("hourly_request_estimate", "window_request_estimate"):
+        assert not costs_reconcile(cost.model_copy(update={field: cost.workload_allocation_cost}))
+    different = cost.rates.model_copy(update={"per_core_hour": Decimal("0.032")})
+    assert not costs_reconcile(cost.model_copy(update={"rates": different}))
+
+
+def test_large_resource_hours_retain_wire_precision() -> None:
+    raw = json.dumps({"code": 200, "data": [{KEY: invoice(600)}]})
+    raw = raw.replace("8947848.53333", "9007199254740993.12345")
+    transport = httpx2.MockTransport(lambda _: httpx2.Response(200, content=raw.encode()))
+    with httpx2.Client(base_url="http://cost.test/", transport=transport) as client:
+        row = fetch(client, allocation_query(600))
+    assert row.ramByteHours == Decimal("9007199254740993.12345")
+
+
+def test_duplicate_wire_fields_do_not_silently_replace_costs() -> None:
+    raw = json.dumps({"code": 200, "data": [{KEY: invoice(600)}]})
+    raw = raw.replace('"cpuCost":', '"cpuCost": 7, "cpuCost":')
+    transport = httpx2.MockTransport(lambda _: httpx2.Response(200, content=raw.encode()))
+    with (
+        httpx2.Client(base_url="http://cost.test/", transport=transport) as client,
+        pytest.raises(IncompleteAllocation, match="Invalid OpenCost response"),
+    ):
+        fetch(client, allocation_query(600))
 
 
 @pytest.mark.parametrize(

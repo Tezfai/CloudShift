@@ -11,6 +11,8 @@ The [planning check](README.md#review-a-request-change) completed 1,120 syntheti
 
 The stable profile capped each reduction at 50%. At one replica and the synthetic rates below, the hourly request estimate fell from $0.01650 to $0.00825 in the model. Both analyses returned the same proposal. Only the existing workload ran. The test provides no candidate performance, node consolidation or billing result.
 
+A separate [admission check](README.md#check-a-proposal-before-approval) used a fresh baseline from 01:54 to 01:56 UTC on 27 December 2026. Peaks were 38.94m CPU and 14.67 MiB of memory. Throughput was 8.00 requests/s with 0.98 ms p95 handler latency and zero errors. The same reduction cap determined both requests. Replay reproduced the proposal, and both Kubernetes dry runs passed. No approval was issued.
+
 ## Modeled allocation
 
 The [cost check](README.md#check-workload-cost) uses one invoice replica on kind. The local rate card `kind-usd-v1` prices one requested CPU core at $0.031 per hour and one GiB of requested memory at $0.004 per hour. Both prices are synthetic.

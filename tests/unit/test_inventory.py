@@ -1,20 +1,62 @@
 """Synthetic Kubernetes objects. No cluster, database or account required."""
 
 import json
+import subprocess
 from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
 import httpx2
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
+from scripts import inventory
 
 from cloudshift.config import InventorySettings, Settings
-from cloudshift.inventory import Cluster, Object, matches, project, quantity
+from cloudshift.inventory import Cluster, Object, Scan, matches, project, quantity
+from cloudshift.inventory_store import InventoryConflict, save
 from cloudshift.kubernetes import NAMESPACE, RESOURCES, capture
 from cloudshift.main import create_app
 from cloudshift.services import QueryError
+
+
+def test_namespace_ca_retries_only_read_on_transient_failure_or_missing_data() -> None:
+    certificate = "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----"
+    with (
+        patch("scripts.inventory.time.sleep") as delay,
+        patch(
+            "scripts.inventory.kubectl",
+            side_effect=[subprocess.CalledProcessError(1, "kubectl"), "", certificate],
+        ) as command,
+    ):
+        assert inventory.namespace_ca("fixture", NAMESPACE) == certificate
+    assert command.call_count == 3
+    assert [wait.args[0] for wait in delay.call_args_list] == [0.5, 1.0]
+    for request in command.call_args_list:
+        assert request.args[:6] == (
+            "fixture",
+            "-n",
+            NAMESPACE,
+            "get",
+            "configmap",
+            "kube-root-ca.crt",
+        )
+        assert "--request-timeout=5s" in request.args
+
+
+@pytest.mark.parametrize("ca", ["", "invalid", "-----BEGIN CERTIFICATE-----\ninvalid"])
+def test_namespace_ca_failure_never_requests_a_token(ca: str) -> None:
+    with (
+        patch("scripts.inventory.time.sleep"),
+        patch(
+            "scripts.inventory.kubectl", side_effect=["https://127.0.0.1:1234", ca, ca, ca]
+        ) as command,
+        pytest.raises(QueryError, match=r"[Nn]amespace CA"),
+    ):
+        inventory.scoped_client("fixture", NAMESPACE, "reader")
+    assert command.call_count == (4 if not ca else 2)
+    assert all("token" not in request.args for request in command.call_args_list)
 
 
 @pytest.mark.parametrize(
@@ -100,6 +142,17 @@ def test_canonical_manifest_and_minimized_snapshot() -> None:
     assert project(cluster, raw, [], []).id != first.id
 
 
+def test_rejects_workloads_from_another_cluster_before_writing() -> None:
+    first = Cluster(id=uuid4(), name="first")
+    second = Cluster(id=uuid4(), name="second")
+    workload = project(first, deployment(), [], [])
+    scan = Scan(cluster=second, namespace=NAMESPACE, workloads=[workload])
+    with patch("cloudshift.inventory_store.psycopg.connect") as connect:
+        with pytest.raises(InventoryConflict, match="identity"):
+            save(SecretStr(""), scan)
+        connect.assert_not_called()
+
+
 def test_budget_selector_semantics() -> None:
     labels = {"app": "invoice", "region": "east"}
     assert not matches(None, labels)
@@ -123,12 +176,17 @@ def test_budget_selector_semantics() -> None:
         matches({"matchExpressions": [{"key": "region", "operator": "Unknown"}]}, labels)
 
 
-def test_only_related_autoscalers_and_budgets_are_retained() -> None:
+@pytest.mark.parametrize("target_version", ["apps/v1", "apps/v1beta2"])
+def test_only_related_autoscalers_and_budgets_are_retained(target_version: str) -> None:
     cluster = Cluster(id=uuid4(), name="dev")
     hpa = {
         "metadata": meta(),
         "spec": {
-            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "invoice"},
+            "scaleTargetRef": {
+                "apiVersion": target_version,
+                "kind": "Deployment",
+                "name": "invoice",
+            },
             "maxReplicas": 4,
             "metrics": [
                 {
@@ -152,6 +210,8 @@ def test_only_related_autoscalers_and_budgets_are_retained() -> None:
     }
     other = deepcopy(hpa)
     other["spec"]["scaleTargetRef"]["kind"] = "StatefulSet"
+    custom = deepcopy(hpa)
+    custom["spec"]["scaleTargetRef"]["apiVersion"] = "custom.example/v1"
     pdbs = [
         {
             "metadata": meta("active"),
@@ -160,7 +220,7 @@ def test_only_related_autoscalers_and_budgets_are_retained() -> None:
         },
         {"metadata": meta("unused"), "spec": {"selector": {"matchLabels": {"app": "different"}}}},
     ]
-    view = project(cluster, deployment(), [hpa, other], pdbs).details
+    view = project(cluster, deployment(), [hpa, other, custom], pdbs).details
     assert len(view.autoscalers) == 1
     cpu, memory = view.autoscalers[0].resource_targets
     assert cpu.utilization_percent == 60 and cpu.container is None
@@ -173,7 +233,20 @@ def test_only_related_autoscalers_and_budgets_are_retained() -> None:
 
 
 @pytest.mark.parametrize(
-    "problem", ["none", "namespace", "incomplete", "drift", "forbidden", "malformed"]
+    "problem",
+    [
+        "none",
+        "namespace",
+        "incomplete",
+        "drift",
+        "forbidden",
+        "malformed",
+        "renamed",
+        "duplicate_uid",
+        "version_type",
+        "kind",
+        "group",
+    ],
 )
 def test_scoped_reader(problem: str) -> None:
     raw = deployment()
@@ -193,11 +266,24 @@ def test_scoped_reader(problem: str) -> None:
             raw["metadata"]["resourceVersion"] = str(calls)
         if problem == "namespace":
             raw["metadata"]["namespace"] = "other"
+        if problem == "renamed":
+            raw["metadata"]["name"] = f"renamed-{calls}"
+        if problem == "version_type":
+            raw["metadata"]["resourceVersion"] = 7
+        if problem == "kind":
+            raw["kind"] = "Service"
+        if problem == "group":
+            raw["apiVersion"] = "custom.example/v1"
+        items = [raw] if path == "deployments" else []
+        if problem == "duplicate_uid" and items:
+            alias = deepcopy(raw)
+            alias["metadata"]["name"] = "second"
+            items.append(alias)
         body = {
             "apiVersion": version,
             "kind": kind + "List",
             "metadata": {"continue": "next" if problem == "incomplete" else ""},
-            "items": [raw] if path == "deployments" else [],
+            "items": items,
         }
         return httpx2.Response(200, content=json.dumps(body).encode())
 
@@ -217,6 +303,51 @@ def test_scoped_reader(problem: str) -> None:
             assert "private-marker" not in str(exc.value)
             if problem == "forbidden":
                 assert calls == 1
+
+
+def test_delayed_confirmation_does_not_supersede_a_newer_empty_scan() -> None:
+    cluster = Cluster(id=uuid4(), name="kind")
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    retired = Scan(
+        cluster=cluster,
+        namespace=NAMESPACE,
+        collected_at=start + timedelta(seconds=5),
+        workloads=[],
+    )
+    raw = deployment()
+    calls = 0
+
+    def serve(req: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        version, path, kind = RESOURCES[calls % len(RESOURCES)]
+        calls += 1
+        assert req.url.path.endswith("/" + path)
+        if kind == "Deployment" and calls > 1:
+            # Force a retry before the final two passes agree.
+            raw["metadata"]["resourceVersion"] = "r8"
+        if kind == "PodDisruptionBudget":
+            # The final response arrives after a concurrent scan observed deletion.
+            clock.now.return_value += timedelta(seconds=2)
+        body = {
+            "apiVersion": version,
+            "kind": kind + "List",
+            "metadata": {},
+            "items": [raw] if kind == "Deployment" else [],
+        }
+        return httpx2.Response(200, content=json.dumps(body).encode())
+
+    with (
+        httpx2.Client(
+            base_url="https://kube.test", transport=httpx2.MockTransport(serve)
+        ) as client,
+        patch("cloudshift.kubernetes.time.sleep"),
+        patch("cloudshift.kubernetes.datetime") as clock,
+    ):
+        clock.now.return_value = start
+        result = capture(client, cluster)
+        assert result.workloads[0].resource_version == "r8"
+        assert result.collected_at == start + timedelta(seconds=4)
+        assert result.collected_at < retired.collected_at < clock.now.return_value
 
 
 def test_unconfigured_inventory_and_writer_redaction(monkeypatch: pytest.MonkeyPatch) -> None:

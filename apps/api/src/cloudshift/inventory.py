@@ -236,7 +236,13 @@ def project(
     scaling = []
     for hpa in hpas:
         ref = hpa["spec"]["scaleTargetRef"]
-        if (ref["apiVersion"], ref["kind"], ref["name"]) == ("apps/v1", "Deployment", meta["name"]):
+        # The HPA controller resolves the target by API group and kind, independent
+        # of which version of the same Deployment resource the reference names.
+        if (
+            ref["kind"] == "Deployment"
+            and ref["name"] == meta["name"]
+            and ref["apiVersion"].partition("/")[0] == "apps"
+        ):
             scaling.append(autoscaler(hpa))
     budgets = [budget(p) for p in pdbs if matches(p["spec"].get("selector"), labels)]
     return Workload(

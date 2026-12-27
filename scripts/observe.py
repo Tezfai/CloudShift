@@ -165,7 +165,9 @@ def forward(name: str, service: str = "prometheus", port: int = 9090) -> Iterato
         f"service/{service}",
         f":{port}",
     )
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, encoding="utf-8") as process:
+    with subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, encoding="utf-8", env=cluster.tool_environment()
+    ) as process:
         try:
             assert process.stdout is not None
             match = re.match(
@@ -221,6 +223,7 @@ def main() -> None:
                         "service/prometheus",
                         "9090:9090",
                     ),
+                    env=cluster.tool_environment(),
                     check=True,
                 )
             if args.action in ("collect", "smoke"):

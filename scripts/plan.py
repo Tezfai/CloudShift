@@ -12,7 +12,7 @@ from uuid import UUID
 import httpx2
 import psycopg
 from fastapi.testclient import TestClient
-from pydantic import AwareDatetime, ValidationError
+from pydantic import AwareDatetime, HttpUrl, ValidationError
 from scripts import cluster, cost, inventory, observe
 
 from cloudshift import evidence, opencost
@@ -70,7 +70,7 @@ def invoice(scan: Scan) -> Workload:
     return matches[0]
 
 
-def collect(name: str, prom: httpx2.Client, oc: httpx2.Client) -> tuple[Scan, PlanningEvidence]:
+def collect(name: str, prom: httpx2.Client, endpoints: Settings) -> tuple[Scan, PlanningEvidence]:
     cost.wait_for_prices(name, prom)
     before = inventory.collect(name)
     source = invoice(before)
@@ -86,17 +86,14 @@ def collect(name: str, prom: httpx2.Client, oc: httpx2.Client) -> tuple[Scan, Pl
     obs = evidence.collect(prom, identity, end, seconds=opencost.SECONDS)
     last = worker(name)
     try:
-        prices = opencost.snapshot(oc, prom)
+        prices = cost.api_snapshot(endpoints)
     except opencost.IncompleteAllocation:
         prices = None
-    after = inventory.collect(name)
+    after = inventory.collect(name, bootstrap=False)
     target = invoice(after)
-    changed = (
-        before.cluster != after.cluster
-        or before.namespace != after.namespace
-        or source != target
-        or identity != observe.identity(name)
-    )
+    if before.cluster != after.cluster or before.namespace != after.namespace:
+        raise RuntimeError("Inventory scope changed during measurement")
+    changed = source != target or identity != observe.identity(name)
     return after, PlanningEvidence(
         scan_id=after.id,
         workload_id=target.id,
@@ -138,6 +135,16 @@ def replay(scan_id: UUID) -> None:
     print(f"Reproduced historical decision from {report.reviewed_at}: {report.decision.status}")
 
 
+def save_review(report: Review) -> None:
+    """Keep the inputs even when the cluster and temporary PostgreSQL stop."""
+    path = report_path(report.evidence.scan_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(report.model_dump_json(indent=2) + "\n")
+    print(f"Local review: {path.relative_to(cluster.ROOT)}")
+    replay(report.evidence.scan_id)
+
+
 def review(bundle: PlanningEvidence) -> Review:
     path = f"/api/workloads/{bundle.workload_id}"
     with TestClient(create_app(Settings())) as api:
@@ -163,6 +170,22 @@ def review(bundle: PlanningEvidence) -> Review:
     return Review(reviewed_at=reviewed_at, workload=workload, evidence=bundle, decision=results[0])
 
 
+def measure(name: str, settings: InventorySettings) -> Review:
+    with (
+        observe.forward(name) as prom,
+        observe.forward(name, "opencost", 9003) as oc,
+        httpx2.Client(base_url=prom, timeout=6, trust_env=False) as metrics,
+    ):
+        endpoints = Settings(prometheus_url=HttpUrl(prom), opencost_url=HttpUrl(oc))
+        scan, bundle = collect(name, metrics, endpoints)
+    save(settings.inventory_database_url, scan)
+    save_evidence(settings.inventory_database_url, bundle)
+    report = review(bundle)
+    if observe.identity(name) != bundle.observation.workload:
+        raise RuntimeError("Workload identity changed during analysis")
+    return report
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["collect", "serve", "smoke", "replay"])
@@ -185,25 +208,10 @@ def main() -> None:
         with observe.managed_cluster(smoke) as name:
             if smoke:
                 cost.install(name, Path(temp))
-            with (
-                observe.forward(name) as prom,
-                observe.forward(name, "opencost", 9003) as oc,
-                httpx2.Client(base_url=prom, timeout=6, trust_env=False) as metrics,
-                httpx2.Client(base_url=oc, timeout=10, trust_env=False) as prices,
-            ):
-                scan, bundle = collect(name, metrics, prices)
-            save(settings.inventory_database_url, scan)
-            save_evidence(settings.inventory_database_url, bundle)
-            report = review(bundle)
+            report = measure(name, settings)
+            bundle = report.evidence
             result = report.decision
-            if observe.identity(name) != bundle.observation.workload:
-                raise RuntimeError("Workload identity changed during analysis")
-            path = report_path(scan.id)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("x", encoding="utf-8") as stream:
-                stream.write(report.model_dump_json(indent=2) + "\n")
-            print(f"Local review: {path.relative_to(cluster.ROOT)}")
-            replay(scan.id)
+            save_review(report)
             if result.candidate:
                 estimate = result.candidate.estimate
                 print(result.candidate.diff)

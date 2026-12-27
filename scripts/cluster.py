@@ -26,10 +26,34 @@ EXPECTED = {
 }
 
 
+def tool_environment() -> dict[str, str]:
+    """Keep project credentials out of infrastructure tools and their children."""
+    private = {
+        "DATABASE_URL",
+        "INVENTORY_DATABASE_URL",
+        "PGPASSWORD",
+        "PGPASSFILE",
+        "OPENAI_API_KEY",
+        "LLM_API_KEY",
+        "LANGSMITH_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "COMPOSE_ENV_FILES",
+        "KUBECONFIG_PATH",
+    }
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() not in private
+        and not key.upper().startswith(("APPROVAL_", "CLOUDSHIFT_PG_", "OTEL_EXPORTER_"))
+    }
+
+
 def run(*args: str, timeout: int = 120, stdin: str | None = None) -> str:
     result = subprocess.run(
         args,
         cwd=ROOT,
+        env=tool_environment(),
         check=True,
         stdout=subprocess.PIPE,
         encoding="utf-8",
@@ -39,12 +63,16 @@ def run(*args: str, timeout: int = 120, stdin: str | None = None) -> str:
     return result.stdout.strip()
 
 
-def preflight() -> dict[str, str | int]:
+def require_local_docker() -> None:
     endpoint = os.environ.get("DOCKER_HOST")
     if not endpoint or os.environ.get("DOCKER_CONTEXT"):
         endpoint = run("docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
     if not endpoint.startswith(("unix:///", "npipe:////./pipe/")):
         raise SystemExit("Use a local Docker socket or Docker Desktop Linux engine.")
+
+
+def preflight() -> dict[str, str | int]:
+    require_local_docker()
     platform, version, cores, memory = run(
         "docker", "info", "--format", "{{.OSType}} {{.ServerVersion}} {{.NCPU}} {{.MemTotal}}"
     ).split()

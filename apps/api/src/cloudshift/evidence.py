@@ -12,8 +12,9 @@ from pydantic import AwareDatetime, BaseModel, Field, FiniteFloat
 from cloudshift.prometheus import Series, query
 
 INTERVAL = 5
+MIN_GAP = INTERVAL / 2
+MAX_GAP = 1.5 * INTERVAL
 WINDOW = 40
-EXPECTED_SAMPLES = WINDOW // INTERVAL
 LATENCY_BOUNDS = frozenset(
     (
         0.00025,
@@ -92,13 +93,25 @@ class Observation(BaseModel):
 def coverage(expression: str, rows: list[Series], end: float, *, seconds: int = WINDOW) -> Coverage:
     """Inspect actual samples. A range query with a fixed step can conceal missed scrapes."""
     issues: set[str] = set()
-    if expression.startswith("http_request_duration_seconds_bucket{"):
+    expected = seconds // INTERVAL
+    metric = expression.partition("{")[0]
+    if metric == "http_request_duration_seconds_bucket":
         try:
-            bounds = {float(row.metric["le"]) for row in rows}
+            buckets = {float(row.metric["le"]): row.values or [] for row in rows}
         except (KeyError, ValueError):
-            bounds = set()
-        if len(rows) != len(LATENCY_BOUNDS) or bounds != LATENCY_BOUNDS:
+            buckets = {}
+        if len(rows) != len(LATENCY_BOUNDS) or buckets.keys() != LATENCY_BOUNDS:
             issues.add("invalid_histogram_buckets")
+        else:
+            # Histogram quantiles can hide invalid cumulative buckets by
+            # repairing the input. Check the original samples before trusting it.
+            for low, high in pairwise(sorted(buckets)):
+                left, right = buckets[low], buckets[high]
+                if len(left) != len(right) or any(
+                    t1 != t2 or v1 > v2 for (t1, v1), (t2, v2) in zip(left, right, strict=True)
+                ):
+                    issues.add("inconsistent_histogram")
+                    break
     elif len(rows) != 1:
         issues.add("unexpected_series_count")
     lengths = []
@@ -106,6 +119,8 @@ def coverage(expression: str, rows: list[Series], end: float, *, seconds: int = 
     for row in rows:
         points = row.values or []
         lengths.append(len(points))
+        if len(points) > expected:
+            issues.add("excess_samples")
         if not points:
             issues.add("empty")
             continue
@@ -114,12 +129,20 @@ def coverage(expression: str, rows: list[Series], end: float, *, seconds: int = 
             issues.add("outside_window")
             continue
         latest.append(times[-1])
-        if end - times[-1] > 2 * INTERVAL:
+        if end - times[-1] > MAX_GAP:
             issues.add("stale")
-        if any(b <= a or b - a > 1.5 * INTERVAL for a, b in pairwise(times)):
+        if times[0] - (end - seconds) > MAX_GAP or any(
+            not MIN_GAP <= b - a <= MAX_GAP for a, b in pairwise(times)
+        ):
             issues.add("scrape_gap")
         if any(not math.isfinite(value) for _, value in points):
             issues.add("nonfinite")
+        if any(value < 0 for _, value in points):
+            issues.add("negative_sample")
+        if metric.endswith(("_total", "_bucket")) and any(
+            b < a for (_, a), (_, b) in pairwise(points)
+        ):
+            issues.add("counter_reset")
         if (
             expression.startswith("kube_pod_container_resource_")
             and len({v for _, v in points}) > 1
@@ -128,7 +151,7 @@ def coverage(expression: str, rows: list[Series], end: float, *, seconds: int = 
         if expression.startswith("up{") and any(value != 1 for _, value in points):
             issues.add("target_down")
         if expression.startswith("container_last_seen{") and any(
-            t - value > 4 * INTERVAL for t, value in points
+            not -INTERVAL <= t - value <= 4 * INTERVAL for t, value in points
         ):
             issues.add("stale_container_stats")
         if expression.startswith("kube_pod_container_status_restarts_total") and any(
@@ -136,7 +159,6 @@ def coverage(expression: str, rows: list[Series], end: float, *, seconds: int = 
         ):
             issues.add("container_restarted")
     samples = min(lengths, default=0)
-    expected = seconds // INTERVAL
     missing = max(0, expected - samples) / expected
     if missing:
         issues.add("missing_samples")
@@ -212,6 +234,10 @@ def collect(
     cpu: list[float] = []
     memory: list[float] = []
     inputs: dict[str, Coverage] = {}
+    gauges: dict[str, float] = {}
+    rate_bounds: dict[str, tuple[float, float]] = {}
+    requests: list[tuple[float, float]] = []
+    histogram_total: list[tuple[float, float]] = []
     results: dict[str, Measurement] = {}
     issues: list[str] = []
     for key, selector in raw.items():
@@ -222,8 +248,22 @@ def collect(
         if inputs[key].issues:
             continue
         points = rows[0].values or []
-        if key == "cpu":
-            # A reset or nonfinite rate invalidates this evidence instead of clipping a spike.
+        if key in ("cpu", "requests"):
+            # With no resets, edge extrapolation can only place the window
+            # rate between the full-window and sampled-span mean rates.
+            (start, first), (stop, last) = points[0], points[-1]
+            delta = last - first
+            metric = "cpu_usage" if key == "cpu" else "throughput"
+            rate_bounds[metric] = (delta / seconds, delta / (stop - start))
+        if key == "restarts" or key.endswith(("_request", "_limit")):
+            gauges[key] = points[-1][1]
+        elif key == "requests":
+            requests = points
+        elif key == "latency":
+            histogram_total = next(
+                row.values or [] for row in rows if float(row.metric["le"]) == math.inf
+            )
+        elif key == "cpu":
             for (t0, v0), (t1, v1) in pairwise(points):
                 rate = (v1 - v0) * 1000 / (t1 - t0)
                 if rate < 0 or not math.isfinite(rate):
@@ -232,12 +272,25 @@ def collect(
                 cpu.append(rate)
         elif key == "memory":
             memory = [value for _, value in points]
+    # The single-threaded fixture records a latency for every completed invoice.
+    if requests and histogram_total and requests != histogram_total:
+        issues.append("latency:request_count_mismatch")
     for key, (unit, expression) in queries(raw, seconds).items():
         values = query(client, expression, end)
         point = values[0].value if len(values) == 1 else None
         value = point[1] if point and math.isfinite(point[1]) else None
         if value is None or value < 0 or (unit == "fraction" and value > 1):
             issues.append(f"{key}:invalid_measurement")
+        elif point and not math.isclose(point[0], end, rel_tol=0, abs_tol=0.001):
+            # Prometheus evaluation instants have millisecond precision.
+            issues.append(f"{key}:misaligned_measurement")
+        elif key in gauges and value != gauges[key]:
+            issues.append(f"{key}:inconsistent_gauge")
+        elif key in rate_bounds:
+            low, high = rate_bounds[key]
+            # Allow for subtracting floating-point epoch timestamps.
+            if value < low * (1 - 1e-7) or value > high * (1 + 1e-7):
+                issues.append(f"{key}:inconsistent_rate")
         results[key] = Measurement(query=expression, unit=unit, value=value)
     if not results["throughput"].value:
         issues.append("no_traffic")

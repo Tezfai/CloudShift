@@ -37,9 +37,9 @@ jobs:
         run: uv run --locked python scripts/with_postgres.py pytest -m integration
 
   kind-smoke:
-    name: Kubernetes, Prometheus, OpenCost, inventory and planning
+    name: Kubernetes, inventory, costs, planning and safety
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,9 +61,11 @@ jobs:
           echo '6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm.tar.gz' | sha256sum --check
           tar -xzf helm.tar.gz --strip-components=1 linux-amd64/helm
           chmod +x kind kubectl helm
-      - name: Verify the invoice workload, telemetry and allocation API in a disposable cluster
-        run: uv run --locked python -m scripts.cost smoke
-      - name: Verify scoped Kubernetes reads, inventory persistence and history in a fresh cluster
+      - name: Install verified OPA and test the request policy
+        run: |
+          uv run --locked python -m scripts.policy install
+          uv run --locked python -m scripts.policy test
+      - name: Verify scoped inventory reads, HPA and disruption budgets in a dedicated cluster
         run: uv run --locked python scripts/with_postgres.py scripts.inventory smoke
-      - name: Check a reproducible request proposal against live local evidence
-        run: uv run --locked python scripts/with_postgres.py scripts.plan smoke
+      - name: Check telemetry, live cost API, plan replay and isolated admission previews together
+        run: uv run --locked python scripts/with_postgres.py scripts.safety smoke

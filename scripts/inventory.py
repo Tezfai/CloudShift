@@ -7,6 +7,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 from uuid import UUID
 
 import httpx2
@@ -26,36 +27,63 @@ from cloudshift.services import QueryError
 READER = "inventory-reader"
 
 
-def collect(name: str) -> Scan:
+def collect(name: str, *, bootstrap: bool = True) -> Scan:
     """Use admin access only for local setup, cluster identity and a scoped token."""
-    kubectl(name, "apply", "--validate=strict", "-f", "infra/inventory/reader.yaml")
+    if bootstrap:
+        kubectl(name, "apply", "--validate=strict", "-f", "infra/inventory/reader.yaml")
     uid = kubectl(name, "get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}")
+    with scoped_client(name, NAMESPACE, READER) as client:
+        return capture(client, Cluster(id=UUID(uid), name=name))
+
+
+def namespace_ca(name: str, namespace: str) -> str:
+    """Read only the namespace's public CA. Never retry credential issuance."""
+    # A fresh namespace can be visible before the root CA publisher catches up.
+    for delay in (0, 0.5, 1.0):
+        if delay:
+            time.sleep(delay)
+        try:
+            ca = kubectl(
+                name,
+                "-n",
+                namespace,
+                "get",
+                "configmap",
+                "kube-root-ca.crt",
+                "--ignore-not-found",
+                "--request-timeout=5s",
+                "-o",
+                r"jsonpath={.data.ca\.crt}",
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            continue
+        if ca:
+            if not ca.startswith("-----BEGIN CERTIFICATE-----") or "PRIVATE KEY" in ca:
+                raise QueryError("Invalid namespace CA")
+            return ca
+    raise QueryError("Namespace CA unavailable")
+
+
+def scoped_client(name: str, namespace: str, account: str) -> httpx2.Client:
+    """Issue a short-lived credential to one local service account."""
     server = kubectl(
         name, "config", "view", "--minify", "-o", "jsonpath={.clusters[0].cluster.server}"
     )
     if not re.fullmatch(r"https://127\.0\.0\.1:\d+", server):
         raise RuntimeError("Expected a loopback kind API server")
-    ca = kubectl(
-        name,
-        "-n",
-        NAMESPACE,
-        "get",
-        "configmap",
-        "kube-root-ca.crt",
-        "-o",
-        r"jsonpath={.data.ca\.crt}",
-    )
-    context = ssl.create_default_context(cadata=ca)
-    token = kubectl(name, "-n", NAMESPACE, "create", "token", READER, "--duration=10m")
-    with httpx2.Client(
+    try:
+        context = ssl.create_default_context(cadata=namespace_ca(name, namespace))
+    except ssl.SSLError:
+        raise QueryError("Invalid namespace CA") from None
+    token = kubectl(name, "-n", namespace, "create", "token", account, "--duration=10m")
+    return httpx2.Client(
         base_url=server,
         headers={"Authorization": f"Bearer {token}"},
         verify=context,
         trust_env=False,
         follow_redirects=False,
         timeout=6,
-    ) as client:
-        return capture(client, Cluster(id=UUID(uid), name=name))
+    )
 
 
 def verify_access(name: str) -> None:
@@ -78,7 +106,9 @@ def verify_access(name: str) -> None:
             "--as",
             f"system:serviceaccount:{NAMESPACE}:{READER}",
         )
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=15, env=cluster.tool_environment()
+        )
         if result.returncode != 1 or result.stdout.strip() != "no":
             raise RuntimeError("Could not confirm inventory RBAC restrictions")
 
@@ -151,11 +181,10 @@ def main() -> None:
 
 def serve() -> None:
     # The API reads PostgreSQL after the temporary operator kubeconfig has been removed.
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in {"INVENTORY_DATABASE_URL", "KUBECONFIG"}
-    }
+    env = cluster.tool_environment()
+    env.pop("KUBECONFIG", None)
+    if "DATABASE_URL" in os.environ:
+        env["DATABASE_URL"] = os.environ["DATABASE_URL"]
     subprocess.run(
         [sys.executable, "-m", "uvicorn", "cloudshift.main:create_app", "--factory"],
         env=env,

@@ -11,7 +11,7 @@ from pydantic import SecretStr, ValidationError
 
 from cloudshift.config import Settings
 from cloudshift.inventory import Record
-from cloudshift.inventory_store import InventoryConflict, StoredWorkload
+from cloudshift.inventory_store import CURRENT_WORKLOAD, InventoryConflict, StoredWorkload
 from cloudshift.planner import Decision, PlanningEvidence, analyze
 from cloudshift.sizing import Profile
 
@@ -60,21 +60,12 @@ def planning_router(settings: Settings) -> APIRouter:
             ) as db:
                 # Resolve the latest namespace scan and its exact evidence in one snapshot.
                 row = db.execute(
-                    """
-                    SELECT w.id,w.name,w.deployment_uid,v.resource_version,v.manifest_digest,
-                           v.details,s.cluster_id,s.namespace,s.id AS scan_id,s.collected_at,
-                           c.name AS cluster_name,p.evidence_id,p.payload
-                    FROM inventory.workloads w
+                    f"""
+                    SELECT w.*,c.name AS cluster_name,p.evidence_id,p.payload
+                    FROM ({CURRENT_WORKLOAD}) w
                     JOIN inventory.clusters c ON c.id=w.cluster_id
-                    JOIN inventory.scans s ON s.id=(
-                        SELECT id FROM inventory.scans
-                        WHERE cluster_id=w.cluster_id AND namespace=w.namespace
-                        ORDER BY collected_at DESC,id DESC LIMIT 1
-                    )
-                    JOIN inventory.workload_versions v ON v.scan_id=s.id AND v.workload_id=w.id
                     LEFT JOIN inventory.planning_evidence p
-                        ON p.scan_id=s.id AND p.workload_id=w.id
-                    WHERE w.id=%s
+                        ON p.scan_id=w.scan_id AND p.workload_id=w.id
                     """,
                     (workload_id,),
                 ).fetchone()

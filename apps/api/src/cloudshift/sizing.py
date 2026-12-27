@@ -4,7 +4,7 @@ from decimal import ROUND_CEILING, Decimal
 from math import ceil
 from typing import Literal
 
-from pydantic import NonNegativeInt, PositiveInt
+from pydantic import Field, NonNegativeInt, PositiveInt
 
 from cloudshift.evidence import UsageSamples
 from cloudshift.inventory import Autoscaler, Record
@@ -12,16 +12,17 @@ from cloudshift.pricing import Charges, RateCard, price
 
 MIB = 1024**2
 Profile = Literal["stable", "bursty", "latency-critical", "batch", "unknown"]
+Binding = Literal["peak", "percentile_headroom", "floor", "reduction_cap"]
 
 
 class Policy(Record):
     version: Literal["local-v1"] = "local-v1"
-    cpu_percentile: PositiveInt
+    cpu_percentile: PositiveInt = Field(le=100)
     cpu_headroom_pct: NonNegativeInt
-    memory_percentile: PositiveInt
+    memory_percentile: PositiveInt = Field(le=100)
     memory_headroom_pct: NonNegativeInt
     peak_memory_margin_pct: NonNegativeInt
-    max_reduction_pct: PositiveInt
+    max_reduction_pct: PositiveInt = Field(le=100)
     cpu_floor_m: PositiveInt = 50
     memory_floor_mib: PositiveInt = 64
     cpu_step_m: PositiveInt = 10
@@ -79,6 +80,10 @@ class Derivation(Record):
     memory_peak_bytes: Decimal
     cpu_required_m: int
     memory_required_bytes: int
+    # Absent only from older reports. These describe the largest bound before
+    # rounding up to the policy step and clamping to the current request.
+    cpu_binding: Binding | None = None
+    memory_binding: Binding | None = None
 
 
 class Estimate(Record):
@@ -93,21 +98,58 @@ class Estimate(Record):
 
 
 class ScalingCheck(Record):
+    autoscaler_name: str
     resource: Literal["cpu", "memory"]
     target_pct: int
     current_utilization_pct: Decimal
     proposed_utilization_pct: Decimal
     current_replicas: int
+    unconstrained_replicas: int
     projected_replicas: int
+    proposed_peak_utilization_pct: Decimal
+    unconstrained_peak_replicas: int
+    projected_peak_replicas: int
 
 
 def percentile(values: list[float], pct: int) -> Decimal:
     """Nearest rank, without interpolation between observations."""
-    return Decimal(str(sorted(values)[ceil(len(values) * pct / 100) - 1]))
+    if not values or not 1 <= pct <= 100:
+        raise ValueError("Expected samples and a percentile from 1 to 100")
+    return Decimal(str(sorted(values)[(len(values) * pct - 1) // 100]))
 
 
 def _rounded(value: Decimal, step: int) -> int:
     return int((value / step).to_integral_value(rounding=ROUND_CEILING)) * step
+
+
+def bounds(
+    current: Requests,
+    policy: Policy,
+    cpu: Decimal,
+    cpu_peak: Decimal,
+    memory: Decimal,
+    memory_peak: Decimal,
+) -> tuple[tuple[Binding, Decimal], tuple[Binding, Decimal]]:
+    """Return the binding constraint and unrounded request for each resource.
+
+    On ties prefer observed peaks, then percentile headroom, ahead of policy limits.
+    """
+    retain = Decimal(100 - policy.max_reduction_pct) / 100
+    cpu_limits: dict[Binding, Decimal] = {
+        "peak": cpu_peak,
+        "percentile_headroom": cpu * (100 + policy.cpu_headroom_pct) / 100,
+        "floor": Decimal(policy.cpu_floor_m),
+        "reduction_cap": current.cpu_millicores * retain,
+    }
+    memory_limits: dict[Binding, Decimal] = {
+        "peak": memory_peak * (100 + policy.peak_memory_margin_pct) / 100,
+        "percentile_headroom": memory * (100 + policy.memory_headroom_pct) / 100,
+        "floor": Decimal(policy.memory_floor_mib * MIB),
+        "reduction_cap": current.memory_bytes * retain,
+    }
+    return max(cpu_limits.items(), key=lambda p: p[1]), max(
+        memory_limits.items(), key=lambda p: p[1]
+    )
 
 
 def size(current: Requests, usage: UsageSamples, policy: Policy) -> tuple[Requests, Derivation]:
@@ -115,18 +157,8 @@ def size(current: Requests, usage: UsageSamples, policy: Policy) -> tuple[Reques
     memory = percentile(usage.memory_bytes, policy.memory_percentile)
     cpu_peak = Decimal(str(max(usage.cpu_millicores)))
     memory_peak = Decimal(str(max(usage.memory_bytes)))
-    retain = Decimal(100 - policy.max_reduction_pct) / 100
-    cpu_target = max(
-        cpu * (100 + policy.cpu_headroom_pct) / 100,
-        cpu_peak,
-        Decimal(policy.cpu_floor_m),
-        current.cpu_millicores * retain,
-    )
-    memory_target = max(
-        memory * (100 + policy.memory_headroom_pct) / 100,
-        memory_peak * (100 + policy.peak_memory_margin_pct) / 100,
-        Decimal(policy.memory_floor_mib * MIB),
-        current.memory_bytes * retain,
+    (cpu_binding, cpu_target), (memory_binding, memory_target) = bounds(
+        current, policy, cpu, cpu_peak, memory, memory_peak
     )
     cpu_m = _rounded(cpu_target, policy.cpu_step_m)
     mem_bytes = _rounded(memory_target, policy.memory_step_mib * MIB)
@@ -144,12 +176,20 @@ def size(current: Requests, usage: UsageSamples, policy: Policy) -> tuple[Reques
             memory_peak_bytes=memory_peak,
             cpu_required_m=cpu_m,
             memory_required_bytes=mem_bytes,
+            cpu_binding=cpu_binding,
+            memory_binding=memory_binding,
         ),
     )
 
 
 def compare(current: Requests, proposed: Requests, replicas: int, rates: RateCard) -> Estimate:
     """Compare requests at fixed replica count, independent of historical usage charges."""
+    if (
+        replicas < 1
+        or proposed.cpu_millicores > current.cpu_millicores
+        or proposed.memory_bytes > current.memory_bytes
+    ):
+        raise ValueError("A reduction requires positive replicas and non-increasing requests")
 
     def hourly(request: Requests) -> Charges:
         return price(
@@ -160,7 +200,7 @@ def compare(current: Requests, proposed: Requests, replicas: int, rates: RateCar
 
     baseline, candidate = hourly(current), hourly(proposed)
     change = baseline.total - candidate.total
-    if replicas < 1 or change <= 0:
+    if change <= 0:
         raise ValueError("A candidate must reduce modeled request cost")
     return Estimate(
         baseline_hourly_usd=baseline,
@@ -180,7 +220,11 @@ def project_scaling(
     current: Requests,
     proposed: Requests,
 ) -> list[ScalingCheck]:
-    """Illustrate utilization sensitivity at mean demand. Still abstain on every HPA."""
+    """Illustrate mean and peak demand sensitivity. Still abstain on every HPA."""
+
+    def clamp(desired: int) -> int:
+        return max(hpa.min_replicas, min(hpa.max_replicas, desired))
+
     results = []
     for metric in hpa.resource_targets:
         target = metric.utilization_percent
@@ -192,17 +236,27 @@ def project_scaling(
         else:
             samples = usage.memory_bytes
             old, new = current.memory_bytes, proposed.memory_bytes
-        mean = sum((Decimal(str(v)) for v in samples), Decimal(0)) / len(samples)
+        total = sum((Decimal(str(v)) for v in samples), Decimal(0))
+        mean = total / len(samples)
         utilization = mean * 100 / new
-        desired = ceil(replicas * utilization / target)
+        peak = Decimal(str(max(samples)))
+        # Delay division until the final step so a repeating mean at an exact
+        # utilization threshold cannot spuriously add a replica.
+        desired = ceil(replicas * total * 100 / (target * new * len(samples)))
+        peak_desired = ceil(replicas * peak * 100 / (target * new))
         results.append(
             ScalingCheck(
+                autoscaler_name=hpa.name,
                 resource=metric.resource,
                 target_pct=target,
                 current_utilization_pct=(mean * 100 / old).quantize(Decimal("0.01")),
                 proposed_utilization_pct=utilization.quantize(Decimal("0.01")),
                 current_replicas=replicas,
-                projected_replicas=max(hpa.min_replicas, min(hpa.max_replicas, desired)),
+                unconstrained_replicas=desired,
+                projected_replicas=clamp(desired),
+                proposed_peak_utilization_pct=(peak * 100 / new).quantize(Decimal("0.01")),
+                unconstrained_peak_replicas=peak_desired,
+                projected_peak_replicas=clamp(peak_desired),
             )
         )
     return results
