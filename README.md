@@ -4,9 +4,79 @@
 
 CloudShift is a Kubernetes FinOps project. It measures how much CPU and memory a workload uses relative to what it requests, alongside throughput, errors and latency. The goal is to help teams evaluate resource changes before rollout.
 
-The [local planner](#review-a-request-change) runs a synthetic invoice service, measures demand and estimates how a request change would affect hourly cost at a fixed replica count. It returns a reviewable diff or explains why it withheld a proposal. It never applies a change.
+The [local planner](#review-a-request-change) runs a synthetic invoice service, measures demand and estimates how a request change would affect hourly cost at a fixed replica count. It returns a reviewable diff or explains why it withheld a proposal. A separate [experiment command](#test-the-experiment-harness) can compare both settings in an isolated namespace after explicit human approval.
 
 [Architecture overview](ARCHITECTURE.md) · [Sample results](BENCHMARK.md) · [CI workflow](.github/workflows/ci.yml)
+
+In the [latest ten-trial invoice comparison](BENCHMARK.md#controlled-comparison), halving CPU and memory requests reduced modeled allocation by 50%. All 24,000 measured requests succeeded. The host, baseline and p99 checks passed. The p95 confidence interval reached +15.81%, above the 15% limit, so the verdict remains **inconclusive**.
+
+## Review saved experiments
+
+Open the read-only dashboard with Python, uv and Node.js 22.13 or newer. From the repository root, run
+
+```sh
+uv sync --locked
+npm --prefix apps/web ci --ignore-scripts
+npm --prefix apps/web run build
+uv run --locked python -m scripts.dashboard --port 3002
+```
+
+Visit [CloudShift on localhost](http://127.0.0.1:3002). No Docker, API key or running cluster is needed. The server replays saved results once at startup. It opens the newest complete comparison by default. **Run history** also lists baseline checks and calibrations. Restart the server to pick up new records.
+
+With no local archive, the dashboard shows a [de-identified example](benchmarks/results/phase-9-invoice.json) from the recorded comparison. Append `--sample` to the last command to use it explicitly. Unfinished or inconsistent local evidence is counted separately and cannot supply a verdict.
+
+Use **View criteria** to compare both settings and inspect the confidence intervals. **Workloads** shows the observation samples, **View diff** shows the exact request edits and **Activity** connects review events to trials. Filter the trial table before exporting a CSV. The **Safety demo** uses synthetic samples to show why a brief memory spike can rule out a cut. None of these actions approves or deploys a change.
+
+## Test the experiment harness
+
+The [v6 baseline diagnostic](BENCHMARK.md#baseline-smoke-results) completed 960 measured requests with zero errors or drops. Windows memory use exceeded the reserve for a longer run. The comparison above used an earlier version. Prefer a quiet, dedicated x86-64 Linux machine with a local Docker Engine. Windows with Docker Desktop and host monitoring is also supported. Run from Windows directly when using Docker Desktop. WSL cannot monitor the outer Windows host.
+
+With the [local Kubernetes prerequisites](#measure-a-workload) and no active CloudShift cluster, check the workstation before starting a disposable baseline.
+
+```sh
+uv sync --locked
+uv run --locked python -m scripts.workstation
+uv run --locked python -m scripts.k6 install --bridge
+uv run --locked python -m scripts.experiment smoke
+```
+
+The first check samples aggregate CPU and available memory for 20 seconds without creating a cluster. The installer verifies the [Linux k6 archive](https://github.com/grafana/k6/releases/tag/v2.4.0). The smoke command uses the isolated, unchanged baseline. It warms up for one minute, measures two minutes of steady and burst traffic, then removes its copy and cluster. The client runs on the local kind network and checks the worker address against both Kubernetes and Docker. Keep this network private.
+
+Inspect the report in `.local/experiments/<run_id>/`. Use `uv run --locked python -m scripts.experiment replay <run_id> --explain` to check saved evidence offline. The explanation includes host and pod memory, CPU refresh timing, latency by traffic level and any paired intervals available. Earlier protocols are replay-only.
+
+If setup stops with `insufficient_host_reserve`, use `uv run --locked python -m scripts.experiment smoke --diagnostic` to investigate one unchanged baseline. This option can collect evidence when peak RAM is between 90% and 95%. A peak of 90% or more in either readiness check or the measurement prevents a pass, even if usage later falls. CPU at 90% or RAM at 95% still blocks a start or invalidates the measurement. The option is unavailable for calibration and comparisons.
+
+### Check baseline stability
+
+After checking the smoke evidence, allow roughly 100 minutes on the same quiet machine. Calibration uses ten fresh baseline pods and never deploys a candidate.
+
+```sh
+uv run --locked python -m scripts.experiment calibrate
+```
+
+The runner checks headroom before cluster creation and allows up to three minutes for startup load to settle. Peak RAM must stay below 90% during readiness checks, baseline qualification and the two-minute planning workload. Host CPU intervals at or above 90% and RAM at or above 95% invalidate a measurement. The runner leaves applications running.
+
+A `calibrated` result selects a fixed [number of pairs](BENCHMARK.md#protocol) from measured variation and checks projected memory use. A noisy or incomplete calibration blocks the comparison. Keep the calibration directories. The runner selects the latest attempt on this host by its recorded preparation time. Ties block qualification. The runner checks its evidence, age (at most 24 hours), host, cluster capacity, workload image and client script. Calibration samples stay separate from comparison data.
+
+### Controlled invoice comparison
+
+Use Docker Compose, the verified [policy tools](#check-a-proposal-before-approval) and [private reviewer settings](#review-interactively). Run the command from an interactive terminal on the calibrated host when ready to review a fresh proposal.
+
+```sh
+uv run --locked python scripts/with_postgres.py scripts.experiment run
+```
+
+Read the target, evidence, request diff, schedule and time limit. A review lasts at most three minutes, including the final live checks. Enter the private token at the hidden prompt, then type `reject` or the displayed `approve-experiment` line with its exact review ID. On a desktop with Tk, add `--window` for masked token entry and a **Copy review line** button. Paste the review line into the confirmation field and approve the displayed count only if you agree. Closing the form or letting the review expire cancels preparation.
+
+One approval covers only that schedule of 5–12 pairs (10–24 trials). Budget about 20 minutes per pair. Each pair tests both settings on fresh Deployments, with order reversed on alternate pairs. Trial starts are limited to 24 minutes per approved pair from consumption of the grant. The maximum is 288 minutes. A failed gate stops the run. Ctrl+C requests teardown. After a hard interruption, inspect the recorded [cluster name](#inspect-a-running-cluster) before cleanup. A new schedule needs fresh approval.
+
+Keep both experiment directories and the matching plan and host records under `.local/plans/`. Offline replay checks the calibration, planning evidence, review, receipt, consumption record, trial identities and verdict. This checks local consistency. It cannot authenticate files from an untrusted source or authorize a deployment.
+
+The [comparison rules](BENCHMARK.md#controlled-comparison) apply only to this synthetic invoice workload. The runner exits with a nonzero status for inconclusive, rejected and invalid outcomes. Check `verdict.json` for completed measurements and `aborted.json` for interrupted schedules. A successful verdict grants no patch export or production access.
+
+A numbered `.fault.json` file records slot offsets for a failed pacing check or pod evidence for a confirmed scheduling failure, restart or out-of-memory termination. A confirmed candidate failure rejects the proposal. A failed baseline, generator fault or unconfirmed timeout invalidates the run.
+
+If OpenCost has no invoice row yet or the row lacks only the final minute, the runner can repeat the same read up to three times at five-second intervals. The pod, window and 90-second freshness limit stay fixed. Conflicting identities, prices or telemetry invalidate the evidence. An allocation validation failure records a category in `aborted.json` and a numbered fault file with timing, request counts, workstation samples and any affected metric and sample count. No service response is saved.
 
 ## Check a proposal before approval
 
@@ -74,7 +144,7 @@ Open the [interactive API](http://127.0.0.1:8000/docs) and use the workload ID f
 | `POST /api/workloads/{workload_id}/analyze` with `{"profile":"stable"}` | The evidence ID, sizing inputs, proposed requests, diff and cost estimate |
 | The same POST with `{}` | An abstention with reason codes |
 
-The planner reads stored evidence for the single invoice replica. It accepts `stable`, `bursty`, `latency-critical`, `batch` and `unknown`. It withholds proposals for stale or incomplete inputs, workload changes, unhealthy baselines and autoscalers. After five minutes from the window end, collect again by restarting the serve command. Stop it with Ctrl+C, then run `python scripts/cluster.py down`.
+The planner reads stored evidence for the single invoice replica. It accepts `stable`, `bursty`, `latency-critical`, `batch` and `unknown`. Evidence from the fixed v6 workload requires `bursty` sizing. A conflicting choice returns `traffic_profile_mismatch`. It withholds proposals for stale or incomplete inputs, workload changes, unhealthy baselines and autoscalers. After five minutes from the window end, collect again by restarting the serve command. Stop it with Ctrl+C, then run `python scripts/cluster.py down`.
 
 For a persistent [development database](#inspect-deployment-inventory), apply the [evidence migration](infra/postgres/migrations/002_planning_evidence.sql) after the inventory migration. With both database URLs set privately, use `uv run --locked python -m scripts.plan collect` on the registered cluster after installing OpenCost. The API needs only the reader URL.
 
@@ -124,7 +194,7 @@ uv run --locked python -m scripts.cost install
 uv run --locked python -m scripts.cost serve
 ```
 
-Open [GET /v1/costs/invoice](http://127.0.0.1:8000/v1/costs/invoice). The response includes the time window, synthetic rates, request estimate, observed allocation and coverage checks. A 503 means a service is unavailable, the data is incomplete or the inputs disagree. During startup, wait for the first full window. The cost route works independently of database readiness.
+Open [GET /v1/costs/invoice](http://127.0.0.1:8000/v1/costs/invoice). The response includes the time window, synthetic rates, request estimate, observed allocation and coverage checks. A 503 means a service is unavailable, the data is incomplete or the inputs disagree. Allocation failures return a short code in `detail`. For instance, `allocation_service_unavailable` identifies an OpenCost read failure and `allocation_metric_unavailable` identifies a supporting Prometheus read failure. The plan retains the code in `cost_issue`. During startup, wait for the first full window. The cost route works independently of database readiness.
 
 Stop the server with Ctrl+C. Run `uv run --locked python -m scripts.cost collect` to save a snapshot, then `python scripts/cluster.py down` to remove the cluster. For a separately launched API, configure both `OPENCOST_URL` and `PROMETHEUS_URL` to reach the same local fixture. The built-in commands handle forwarding automatically.
 
@@ -188,3 +258,11 @@ uv run --locked python scripts/with_postgres.py pytest -m integration
 The default suite uses fixtures, mocks and local HTTP tests. The final command exercises real PostgreSQL authentication, permissions, inventory transactions, evidence storage and single-use decisions with synthetic reviewers. The disposable database helper requires a local Docker socket or Docker Desktop Linux engine.
 
 CI defines these checks on Python 3.12 and 3.13. The Kubernetes job runs the policy tests and uses two disposable clusters. One checks the autoscaler and disruption budget. The other uses one measurement window for the cost API, reproducible planning and isolated admission previews.
+
+After the [dashboard build](#review-saved-experiments), run the browser checks from the repository root. Playwright uses installed Chrome on Windows. On Linux or macOS, install Chromium first with `npx playwright install chromium` from `apps/web`. The test server uses only the bundled example on port 3179.
+
+```sh
+npm --prefix apps/web run typecheck
+npm --prefix apps/web run lint
+npm --prefix apps/web test
+```

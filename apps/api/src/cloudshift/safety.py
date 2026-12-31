@@ -106,14 +106,15 @@ class Ticket(Record):
     diff: str
     # Pre-summary local reports can still be inspected with their original IDs.
     basis: ReviewBasis | None = None
+    # An ordinary dry-run review can never be redeemed by the trial executor.
+    experiment_digest: Digest | None = None
     issued_at: AwareDatetime
     expires_at: AwareDatetime
 
     @property
     def review_id(self) -> str:
-        return digest(
-            self.model_dump(mode="json", exclude={"basis"} if self.basis is None else None)
-        )
+        missing = {key for key in ("basis", "experiment_digest") if getattr(self, key) is None}
+        return digest(self.model_dump(mode="json", exclude=missing))
 
 
 def utcnow() -> datetime:
@@ -197,6 +198,12 @@ def check_live(snapshot: Snapshot, live: Live, scope: Scope, now: datetime) -> C
     current = analyze(item, data, snapshot.decision.profile, now)
     if current != snapshot.decision or not current.candidate:
         raise Blocked("stale_or_invalid_plan")
+    check_source(snapshot, live, scope)
+    return current.candidate
+
+
+def check_source(snapshot: Snapshot, live: Live, scope: Scope) -> None:
+    item, data = snapshot.workload, snapshot.evidence
     records = [w for w in live.inventory.workloads if w.name == item.name]
     expected = Workload.model_validate(item.model_dump(include=set(Workload.model_fields)))
     if (
@@ -207,7 +214,6 @@ def check_live(snapshot: Snapshot, live: Live, scope: Scope, now: datetime) -> C
         or live.pod != data.observation.workload
     ):
         raise Blocked("live_state_changed")
-    return current.candidate
 
 
 class Gate:
@@ -223,6 +229,7 @@ class Gate:
         policy_digest: Callable[[], str],
         dry_run: Callable[[Object], Object],
         clock: Callable[[], datetime] = utcnow,
+        experiment_digest: Digest | None = None,
     ) -> None:
         self.snapshot = snapshot
         self.scope = scope
@@ -232,6 +239,7 @@ class Gate:
         self.policy_digest = policy_digest
         self.dry_run = dry_run
         self.clock = clock
+        self.experiment_digest = experiment_digest
 
     def _fresh(self) -> Candidate:
         live = self.read_live()
@@ -287,6 +295,7 @@ class Gate:
             admitted_digest=admitted_hash,
             diff=candidate.diff,
             basis=ReviewBasis.from_snapshot(self.snapshot, candidate),
+            experiment_digest=self.experiment_digest,
             issued_at=now,
             expires_at=deadline,
         )

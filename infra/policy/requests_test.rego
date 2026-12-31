@@ -11,7 +11,7 @@ deployment(cpu, ram) := {
 	"spec": {"replicas": 1, "template": {"spec": {
 		"automountServiceAccountToken": false,
 		"containers": [{
-			"name": "invoice", "image": "cloudshift.local/invoice:v2",
+			"name": "invoice", "image": "cloudshift.local/invoice:v3",
 			"securityContext": {"allowPrivilegeEscalation": false},
 			"resources": {"requests": {"cpu": cpu, "memory": ram}, "limits": {"cpu": "1"}},
 		}],

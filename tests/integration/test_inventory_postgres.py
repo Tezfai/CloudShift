@@ -11,10 +11,12 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.types.json import Jsonb
 from tests.planning_data import example
 
+from cloudshift import study
 from cloudshift.config import InventorySettings, Settings
 from cloudshift.inventory import Cluster, Scan, project
 from cloudshift.inventory_store import InventoryConflict, save
 from cloudshift.main import create_app
+from cloudshift.opencost import AllocationIssue
 from cloudshift.planner import Decision, PlanningEvidence
 from cloudshift.planning_api import save_evidence
 
@@ -242,6 +244,35 @@ def test_plan_uses_only_evidence_from_latest_scan(config: InventorySettings) -> 
         )
         assert save(url, empty)
         assert client.post(base + "/analyze", json=params).status_code == 404
+
+
+@pytest.mark.parametrize("outage", [True, False])
+def test_mixed_workload_and_cost_diagnosis_survive_jsonb_round_trip(
+    config: InventorySettings, outage: bool
+) -> None:
+    scan, item, bundle = example(source_cpu=True)
+    bundle.traffic.profile = study.PROFILE
+    if outage:
+        bundle = bundle.model_copy(update={"cost": None, "cost_issue": AllocationIssue.METRICS})
+    assert save(config.inventory_database_url, scan)
+    assert save_evidence(config.inventory_database_url, bundle)
+    path = f"/api/workloads/{item.id}"
+    with TestClient(create_app(Settings())) as client:
+        raw = client.get(path + "/evidence")
+        assert PlanningEvidence.model_validate_json(raw.content) == bundle
+        mismatch = client.post(path + "/analyze", json={"profile": "stable"}).json()
+        assert mismatch["candidate"] is None and "traffic_profile_mismatch" in mismatch["reasons"]
+        result = Decision.model_validate_json(
+            client.post(path + "/analyze", json={"profile": "bursty"}).content
+        )
+    assert result.evidence_id == bundle.evidence_id
+    if outage:
+        assert result.candidate is None and result.reasons == [
+            "unverified_cost",
+            "allocation_metric_unavailable",
+        ]
+    else:
+        assert result.candidate and result.candidate.proposed.cpu_millicores >= 350
 
 
 def test_corrupt_evidence_is_never_served(config: InventorySettings) -> None:

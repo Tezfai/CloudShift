@@ -20,6 +20,14 @@ class QueryError(RuntimeError):
     """Unavailable, partial or invalid service response."""
 
 
+def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject ambiguous JSON before a later field can replace an earlier observation."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate observation field")
+    return result
+
+
 def read(client: httpx2.Client, service: str, path: str, params: dict[str, str]) -> bytes:
     for attempt in range(4):
         try:

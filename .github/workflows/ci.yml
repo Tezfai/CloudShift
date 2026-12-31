@@ -33,8 +33,39 @@ jobs:
       - run: uv run --locked mypy
       - name: Unit and HTTP contract tests
         run: uv run --locked pytest
+      - name: Check k6 slot deadlines with simulated wake-ups
+        run: node --test tests/load/invoice.test.mjs
       - name: PostgreSQL integration tests
         run: uv run --locked python scripts/with_postgres.py pytest -m integration
+
+  dashboard:
+    name: Read-only dashboard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.14.0"
+          python-version: "3.13"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - run: uv sync --locked
+      - run: npm ci --ignore-scripts
+        working-directory: apps/web
+      - run: npm run lint && npm run typecheck && npm run build
+        working-directory: apps/web
+      - run: npx playwright install --with-deps chromium
+        working-directory: apps/web
+      - name: Test the public snapshot without a cluster
+        run: npm test
+        working-directory: apps/web
 
   kind-smoke:
     name: Kubernetes, inventory, costs, planning and safety
@@ -69,3 +100,8 @@ jobs:
         run: uv run --locked python scripts/with_postgres.py scripts.inventory smoke
       - name: Check telemetry, live cost API, plan replay and isolated admission previews together
         run: uv run --locked python scripts/with_postgres.py scripts.safety smoke
+      - name: Measure an unchanged invoice copy with k6 on manual runs
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          uv run --locked python -m scripts.k6 install --bridge
+          uv run --locked python -m scripts.experiment smoke

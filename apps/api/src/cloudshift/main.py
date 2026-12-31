@@ -73,7 +73,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ):
                 return snapshot(opencost, prometheus)
         except IncompleteAllocation as exc:
-            raise HTTPException(503, str(exc), headers=headers) from None
+            raise HTTPException(503, exc.issue.value, headers=headers) from None
         except QueryError:
             raise HTTPException(503, "Cost services unavailable", headers=headers) from None
 

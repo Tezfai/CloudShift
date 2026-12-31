@@ -169,7 +169,7 @@ class ReviewSession:
             return Receipt.model_validate(row)
 
     def consume(self, receipt_id: UUID) -> None:
-        """One-time internal check for an isolated experiment. No Kubernetes write follows."""
+        """Consume a fresh decision once. The trial runner separately gates each write."""
         review = self.inspect()
         receipt = review.decision
         if (

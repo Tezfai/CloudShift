@@ -86,6 +86,31 @@ kubeconfig-*
 /benchmarks/plans/
 /benchmarks/approvals/
 /benchmarks/safety/
+/benchmarks/experiments/
+/benchmarks/trials/
+*.experiment.json
+*.experiment.json.*
+*.experiment.csv
+*.experiment.csv.*
+*.trial.json
+*.trial.json.*
+*.host.json
+*.host.json.*
+*.fault.json
+*.fault.json.*
+*.k6.json
+*.k6.ndjson
+*.k6.ndjson.*
+*.calibration.json
+*.calibration.json.*
+*.calibration.csv
+*.calibration.csv.*
+*.k6.json.gz
+*.k6.csv
+*.k6-summary.json
+k6.exe
+k6-v*-windows-amd64.zip
+k6-v*-linux-amd64.tar.gz
 /infra/policy/.cache/
 *.approval.json
 *.approval.json.*
@@ -129,6 +154,7 @@ pgpass.conf
 # Keep generated benchmark data local. Allow only individually reviewed evidence.
 /benchmarks/results/*
 !/benchmarks/results/phase-2-smoke.json
+!/benchmarks/results/phase-9-invoice.json
 /benchmarks/raw/
 /benchmarks/reports/
 pgdata/
@@ -166,6 +192,13 @@ build/
 # Web tooling
 node_modules/
 .next/
+next-env.d.ts
+.playwright/
+blob-report/
+*.dashboard.json
+*.dashboard.json.*
+*.dashboard.csv
+*.dashboard.csv.*
 out/
 *.tsbuildinfo
 playwright-report/

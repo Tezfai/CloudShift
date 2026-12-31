@@ -4,16 +4,17 @@ import json
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
+from enum import StrEnum
 from typing import Annotated, Literal
 from uuid import UUID
 
 import httpx2
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from cloudshift.evidence import Coverage, coverage
+from cloudshift.evidence import INTERVAL, Coverage, check_namespace, coverage
 from cloudshift.pricing import GIB, LOCAL_RATES, Charges, RateCard, price, prorate
 from cloudshift.prometheus import query
-from cloudshift.services import QueryError, read
+from cloudshift.services import QueryError, read, unique_fields
 
 SECONDS = 120
 RESOLUTION = 60
@@ -23,14 +24,46 @@ HOURS = Decimal(SECONDS) / 3600
 Quantity = Annotated[Decimal, Field(ge=0, le=10**18, allow_inf_nan=False)]
 
 
+class AllocationIssue(StrEnum):
+    """Safe failure categories for the experiment record."""
+
+    UNKNOWN = "incomplete_allocation"
+    SERVICE = "allocation_service_unavailable"
+    METRICS = "allocation_metric_unavailable"
+    MISSING = "allocation_missing"
+    AMBIGUOUS = "allocation_ambiguous"
+    PARTIAL = "allocation_partial_response"
+    INVALID = "allocation_invalid_response"
+    IDENTITY = "allocation_identity"
+    COVERAGE = "allocation_metric_coverage"
+    DISAGREEMENT = "allocation_metric_disagreement"
+    WINDOW = "allocation_window"
+    RESOURCE = "allocation_resources"
+    PRICING = "allocation_pricing"
+    STALE = "allocation_stale"
+
+
 class IncompleteAllocation(QueryError):
     """Do not present incomplete, stale or irreconcilable data as a cost."""
+
+    def __init__(
+        self,
+        message: str,
+        issue: AllocationIssue = AllocationIssue.UNKNOWN,
+        *,
+        metric: str | None = None,
+        sample_count: int | None = None,
+    ):
+        super().__init__(message)
+        self.issue = issue
+        self.metric = metric
+        self.sample_count = sample_count
 
 
 class Target(BaseModel):
     cluster: str = Field(pattern=r"^cloudshift-[a-f0-9]{12}$")
     node: str = Field(pattern=r"^cloudshift-[a-f0-9]{12}-worker$")
-    namespace: Literal["finops-bench"]
+    namespace: str = Field(pattern=r"^finops-(bench|test-[a-f0-9]{16})$")
     pod: str = Field(pattern=r"^invoice-[a-z0-9]+-[a-z0-9]+$")
     container: Literal["invoice"]
 
@@ -101,57 +134,65 @@ class CostSnapshot(BaseModel):
     coverage: dict[str, Coverage]
 
 
-def allocation_query(end: int) -> dict[str, str]:
+def allocation_query(end: int, seconds: int = SECONDS) -> dict[str, str]:
+    if seconds not in (SECONDS, 300):
+        raise ValueError("Expected an aligned planning or experiment window")
     return {
-        "window": f"{end - SECONDS},{end}",
+        "window": f"{end - seconds},{end}",
         "resolution": f"{RESOLUTION // 60}m",
-        "step": f"{SECONDS // 60}m",
+        "step": f"{seconds // 60}m",
         "aggregate": "cluster,node,namespace,pod,container",
         "includeIdle": "false",
         "shareIdle": "false",
     }
 
 
-def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate field in OpenCost response")
-    return result
-
-
-def fetch(client: httpx2.Client, params: dict[str, str]) -> Allocation:
+def fetch(
+    client: httpx2.Client, params: dict[str, str], namespace: str = "finops-bench"
+) -> Allocation:
+    check_namespace(namespace)
     body = read(client, "OpenCost", "allocation", params)
     try:
         # Decode decimals directly. A float can lose an entire five-place wire unit
         # when byte-hours become large.
         response = Response.model_validate(
-            json.loads(body, parse_float=Decimal, object_pairs_hook=_unique_fields)
+            json.loads(body, parse_float=Decimal, object_pairs_hook=unique_fields)
         )
         if response.warnings or response.error:
-            raise IncompleteAllocation("Partial OpenCost response")
+            raise IncompleteAllocation("Partial OpenCost response", AllocationIssue.PARTIAL)
         matches = [
             (key, value)
             for key, value in response.data[0].items()
-            if "/finops-bench/" in key and key.endswith("/invoice")
+            if f"/{namespace}/" in key and key.endswith("/invoice")
         ]
+        if not matches:
+            raise IncompleteAllocation("Missing invoice allocation", AllocationIssue.MISSING)
         if len(matches) != 1:
-            raise IncompleteAllocation("Expected one invoice allocation")
+            raise IncompleteAllocation("Expected one invoice allocation", AllocationIssue.AMBIGUOUS)
         key, value = matches[0]
         row = Allocation.model_validate(value)
     except (ValueError, RecursionError, ArithmeticError):
-        raise IncompleteAllocation("Invalid OpenCost response") from None
+        raise IncompleteAllocation("Invalid OpenCost response", AllocationIssue.INVALID) from None
     target = row.properties
     expected = "/".join(
         (target.cluster, target.node, target.namespace, target.pod, target.container)
     )
-    if row.name != key or expected != key or target.node != f"{target.cluster}-worker":
-        raise IncompleteAllocation("Inconsistent workload identity")
+    if (
+        row.name != key
+        or expected != key
+        or target.node != f"{target.cluster}-worker"
+        or target.namespace != namespace
+    ):
+        raise IncompleteAllocation("Inconsistent workload identity", AllocationIssue.IDENTITY)
     return row
 
 
-def metric_checks(node: str, cpu: Decimal, memory: Decimal) -> dict[str, tuple[str, Decimal]]:
+def metric_checks(
+    node: str, cpu: Decimal, memory: Decimal, namespace: str = "finops-bench"
+) -> dict[str, tuple[str, Decimal]]:
     # Select all invoice request series so an overlapping replica invalidates the window.
-    container = 'job="kube-state-metrics",namespace="finops-bench",container="invoice"'
+    check_namespace(namespace)
+    container = f'job="kube-state-metrics",namespace="{namespace}",container="invoice"'
     worker = f'job="opencost",node="{node}"'
     requests = "kube_pod_container_resource_requests"
     checks = {
@@ -173,35 +214,58 @@ def metric_checks(node: str, cpu: Decimal, memory: Decimal) -> dict[str, tuple[s
 
 
 def verify_metrics(
-    client: httpx2.Client, row: Allocation, end: int
+    client: httpx2.Client, row: Allocation, end: int, seconds: int = SECONDS
 ) -> tuple[UUID, dict[str, Coverage]]:
     checks = metric_checks(
-        row.properties.node, row.cpuCoreRequestAverage, row.ramByteRequestAverage
+        row.properties.node,
+        row.cpuCoreRequestAverage,
+        row.ramByteRequestAverage,
+        row.properties.namespace,
     )
     results: dict[str, Coverage] = {}
     identifiers: set[UUID] = set()
     for key, (selector, expected) in checks.items():
-        expr = f"{selector}[{SECONDS}s]"
-        rows = query(client, expr, end, matrix=True)
-        check = coverage(expr, rows, end, seconds=SECONDS)
+        expr = f"{selector}[{seconds}s]"
+        try:
+            rows = query(client, expr, end, matrix=True)
+        except QueryError:
+            raise IncompleteAllocation(
+                "Allocation metric unavailable", AllocationIssue.METRICS, metric=key
+            ) from None
+        check = coverage(expr, rows, end, seconds=seconds)
         if check.issues:
-            raise IncompleteAllocation(f"Insufficient metric coverage for {key}")
+            raise IncompleteAllocation(
+                f"Insufficient metric coverage for {key}",
+                AllocationIssue.COVERAGE,
+                metric=key,
+                sample_count=check.sample_count,
+            )
         series = rows[0]
         if any(Decimal(str(value)) != expected for _, value in series.values or []):
-            raise IncompleteAllocation(f"Inconsistent {key}")
+            raise IncompleteAllocation(
+                f"Inconsistent {key}",
+                AllocationIssue.DISAGREEMENT,
+                metric=key,
+                sample_count=check.sample_count,
+            )
         if key in ("cpu_request", "memory_request", "restarts"):
             labels = series.metric
             if labels.get("pod") != row.properties.pod or (
                 key != "restarts" and labels.get("node") != row.properties.node
             ):
-                raise IncompleteAllocation("Pod or worker changed")
+                raise IncompleteAllocation("Pod or worker changed", AllocationIssue.IDENTITY)
             try:
-                identifiers.add(UUID(labels.get("uid", "")))
+                uid = UUID(labels.get("uid", ""))
+                if not uid.int or str(uid) != labels["uid"]:
+                    raise ValueError
+                identifiers.add(uid)
             except ValueError:
-                raise IncompleteAllocation("Missing pod identity") from None
+                raise IncompleteAllocation(
+                    "Missing pod identity", AllocationIssue.IDENTITY
+                ) from None
         results[key] = check
     if len(identifiers) != 1:
-        raise IncompleteAllocation("Pod was replaced")
+        raise IncompleteAllocation("Pod was replaced", AllocationIssue.IDENTITY)
     return identifiers.pop(), results
 
 
@@ -211,16 +275,18 @@ def _allocation_matches(
     core_hours: Decimal,
     byte_hours: Decimal,
     observed: Charges,
+    seconds: int = SECONDS,
 ) -> bool:
     """Check the allocation floor and reconcile three independently rounded wire charges."""
+    hours = Decimal(seconds) / 3600
     if (
         request_cores <= 0
         or request_bytes <= 0
         or core_hours <= 0
         or byte_hours <= 0
         or observed.total <= 0
-        or core_hours + HALF_UNIT < request_cores * HOURS
-        or byte_hours + HALF_UNIT < request_bytes * HOURS
+        or core_hours + HALF_UNIT < request_cores * hours
+        or byte_hours + HALF_UNIT < request_bytes * hours
     ):
         return False
     expected = price(core_hours, byte_hours)
@@ -235,7 +301,7 @@ def _allocation_matches(
     )
 
 
-def costs_reconcile(cost: CostSnapshot) -> bool:
+def costs_reconcile(cost: CostSnapshot, seconds: int = SECONDS) -> bool:
     """Recheck stored evidence against the same pricing rules as a live allocation."""
     if cost.rates != LOCAL_RATES:
         return False
@@ -246,10 +312,11 @@ def costs_reconcile(cost: CostSnapshot) -> bool:
         cost.allocated_core_hours,
         cost.allocated_byte_hours,
         cost.workload_allocation_cost,
+        seconds,
     ):
         return False
     hourly = price(cost.request_cores, memory)
-    window = prorate(hourly, SECONDS)
+    window = prorate(hourly, seconds)
     return (
         cost.hourly_request_estimate == hourly
         and cost.window_request_estimate == window
@@ -257,25 +324,32 @@ def costs_reconcile(cost: CostSnapshot) -> bool:
     )
 
 
-def reconcile(row: Allocation, end: int) -> Charges:
+def reconcile(row: Allocation, end: int, seconds: int = SECONDS) -> Charges:
     """Check the observed resource hours before comparing independently rounded charges."""
-    start = datetime.fromtimestamp(end - SECONDS, UTC)
+    start = datetime.fromtimestamp(end - seconds, UTC)
     finish = datetime.fromtimestamp(end, UTC)
     if (
         row.window != Window(start=start, end=finish)
         or row.start != start
         or row.end != finish
-        or row.minutes * 60 != SECONDS
+        or row.minutes * 60 != seconds
     ):
-        raise IncompleteAllocation("OpenCost window incomplete or misaligned")
+        raise IncompleteAllocation(
+            "OpenCost window incomplete or misaligned", AllocationIssue.WINDOW
+        )
+    return _reconcile_charges(row, seconds)
+
+
+def _reconcile_charges(row: Allocation, seconds: int) -> Charges:
+    hours = Decimal(seconds) / 3600
     if (
         row.ramByteRequestAverage != int(row.ramByteRequestAverage)
         or row.cpuCores < row.cpuCoreRequestAverage
         or row.ramBytes < row.ramByteRequestAverage
-        or abs(row.cpuCores * HOURS - row.cpuCoreHours) > HALF_UNIT * (1 + HOURS)
-        or abs(row.ramBytes * HOURS - row.ramByteHours) > HALF_UNIT * (1 + HOURS)
+        or abs(row.cpuCores * hours - row.cpuCoreHours) > HALF_UNIT * (1 + hours)
+        or abs(row.ramBytes * hours - row.ramByteHours) > HALF_UNIT * (1 + hours)
     ):
-        raise IncompleteAllocation("Invalid resource allocation")
+        raise IncompleteAllocation("Invalid resource allocation", AllocationIssue.RESOURCE)
     observed = Charges(cpu=row.cpuCost, memory=row.ramCost, total=row.totalCost)
     if not _allocation_matches(
         row.cpuCoreRequestAverage,
@@ -283,25 +357,86 @@ def reconcile(row: Allocation, end: int) -> Charges:
         row.cpuCoreHours,
         row.ramByteHours,
         observed,
+        seconds,
     ):
-        raise IncompleteAllocation("Allocation does not reconcile with synthetic rates")
+        raise IncompleteAllocation(
+            "Allocation does not reconcile with synthetic rates", AllocationIssue.PRICING
+        )
     return observed
 
 
 def snapshot(opencost: httpx2.Client, prometheus: httpx2.Client) -> CostSnapshot:
     # Leave two scrape intervals for ingestion and use a closed whole-minute window.
     end = (int(time.time()) - 10) // RESOLUTION * RESOLUTION
-    params = allocation_query(end)
-    row = fetch(opencost, params)
-    observed = reconcile(row, end)
-    uid, checks = verify_metrics(prometheus, row, end)
+    return priced_window(opencost, prometheus, "finops-bench", end, SECONDS)
+
+
+def _trial_row(
+    client: httpx2.Client, params: dict[str, str], target: Target, end: int, seconds: int
+) -> Allocation:
+    """Wait at most three scrape intervals for the same closed window to arrive."""
+    start = datetime.fromtimestamp(end - seconds, UTC)
+    finish = datetime.fromtimestamp(end, UTC)
+    for attempt in range(4):
+        if attempt:
+            time.sleep(INTERVAL)
+        if not 0 <= time.time() - end <= 90:
+            raise IncompleteAllocation("Stale cost observation", AllocationIssue.STALE)
+        try:
+            row = fetch(client, params, target.namespace)
+        except IncompleteAllocation as exc:
+            if exc.issue is AllocationIssue.MISSING and attempt < 3:
+                continue
+            raise
+        if row.properties != target:
+            raise IncompleteAllocation("Unexpected trial target", AllocationIssue.IDENTITY)
+        # A missing final minute can arrive late. Never retry a shifted window,
+        # a conflicting identity, or an already complete but inconsistent row.
+        if (
+            attempt < 3
+            and row.window == Window(start=start, end=finish)
+            and row.start == start
+            and row.end.timestamp() == end - RESOLUTION
+            and row.minutes * 60 == seconds - RESOLUTION
+        ):
+            _reconcile_charges(row, seconds - RESOLUTION)
+            continue
+        return row
+    raise AssertionError("Unreachable allocation attempt")
+
+
+def priced_window(
+    opencost: httpx2.Client,
+    prometheus: httpx2.Client,
+    namespace: str,
+    end: int,
+    seconds: int,
+    *,
+    trial_target: Target | None = None,
+) -> CostSnapshot:
+    params = allocation_query(end, seconds)
+    try:
+        if trial_target is None:
+            row = fetch(opencost, params, namespace)
+        else:
+            if trial_target.namespace != namespace:
+                raise IncompleteAllocation("Unexpected trial namespace", AllocationIssue.IDENTITY)
+            row = _trial_row(opencost, params, trial_target, end, seconds)
+    except IncompleteAllocation:
+        raise
+    except QueryError:
+        raise IncompleteAllocation(
+            "Allocation service unavailable", AllocationIssue.SERVICE
+        ) from None
+    observed = reconcile(row, end, seconds)
+    uid, checks = verify_metrics(prometheus, row, end, seconds)
     collected = datetime.now(UTC)
     if not 0 <= collected.timestamp() - end <= 90:
-        raise IncompleteAllocation("Stale cost observation")
+        raise IncompleteAllocation("Stale cost observation", AllocationIssue.STALE)
     cpu = row.cpuCoreRequestAverage
     memory = row.ramByteRequestAverage
     hourly = price(cpu, memory)
-    estimate = prorate(hourly, SECONDS)
+    estimate = prorate(hourly, seconds)
     return CostSnapshot(
         collected_at=collected,
         window=row.window,

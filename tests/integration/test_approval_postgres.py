@@ -23,7 +23,7 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
-def session() -> ReviewSession:
+def session(request: pytest.FixtureRequest) -> ReviewSession:
     writer = InventorySettings()
     settings = ReviewSettings(
         approval_reviewer="integration-fixture", approval_token=SecretStr(secrets.token_urlsafe(32))
@@ -37,7 +37,7 @@ def session() -> ReviewSession:
         config = conninfo_to_dict(url.get_secret_value())
         if (config["host"], config["dbname"], config["user"]) != ("127.0.0.1", "cloudshift", role):
             pytest.fail("Use the disposable PostgreSQL helper")
-    gate = fixture_gate()
+    gate = fixture_gate(batch=getattr(request, "param", "") == "batch")
     save(writer.inventory_database_url, gate.read_live().inventory)
     save_evidence(writer.inventory_database_url, gate.snapshot.evidence)
     return ReviewSession(settings, gate)

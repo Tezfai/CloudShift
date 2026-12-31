@@ -44,6 +44,17 @@ def test_remote_docker_context_blocks_even_disposable_database(
         ("scripts.plan", "smoke", True, False, False),
         ("scripts.safety", "smoke", True, True, False),
         ("scripts.safety", "serve", True, True, True),
+        ("scripts.experiment", "smoke", False, False, False),
+        ("scripts.experiment", "smoke --bridge", False, False, False),
+        ("scripts.experiment", "calibrate", False, False, False),
+        ("scripts.experiment", "calibrate --window", False, False, False),
+        ("scripts.experiment", "run", True, True, True),
+        ("scripts.experiment", "run --window", True, True, True),
+        ("scripts.experiment", "run --bridge", True, True, True),
+        ("scripts.experiment", "run --bridge --window", True, True, True),
+        ("scripts.experiment", "run --window --bridge", True, True, True),
+        ("scripts.experiment", "run --bridge --other", False, False, False),
+        ("scripts.experiment", "smoke --window", False, False, False),
     ],
 )
 def test_disposable_process_credentials_are_scoped(
@@ -77,7 +88,7 @@ def test_disposable_process_credentials_are_scoped(
     ):
         child = launch.return_value.__enter__.return_value
         child.wait.side_effect = [KeyboardInterrupt(), 0] if interactive else [0]
-        assert with_postgres.main([module, action]) == 0
+        assert with_postgres.main([module, *action.split()]) == 0
     child.kill.assert_not_called()
     if interactive:
         child.wait.assert_called_with(timeout=150)

@@ -5,6 +5,7 @@ import secrets
 import subprocess
 import time
 from copy import deepcopy
+from typing import Literal
 
 import httpx2
 from scripts import cluster, inventory, observe, policy
@@ -13,6 +14,39 @@ from cloudshift.inventory import Object
 from cloudshift.safety import Blocked, Gate, Live, Scope, Snapshot, admitted
 
 POLICY_MESSAGE = "CloudShift only permits invoice dry runs"
+
+
+def verify_denied(
+    name: str,
+    scope: Scope,
+    account: Literal["preview", "trial-runner"],
+    verb: str,
+    resource: str,
+    namespace: str,
+) -> None:
+    """Retry only a timed-out permission query. Require an explicit denial."""
+    cmd = cluster.kubectl_command(
+        name,
+        "auth",
+        "can-i",
+        verb,
+        resource,
+        "-n",
+        namespace,
+        "--as",
+        f"system:serviceaccount:{scope.namespace}:{account}",
+    )
+    for timeout in (15, 30):
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout, env=cluster.tool_environment()
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        if result.returncode != 1 or result.stdout.strip() != "no":
+            raise Blocked("excessive_rbac")
+        return
+    raise Blocked("permission_check_timeout")
 
 
 def scope_for(name: str, namespace: str) -> Scope:
@@ -24,10 +58,18 @@ def scope_for(name: str, namespace: str) -> Scope:
     return Scope(namespace=namespace, uid=meta["uid"])
 
 
-def bootstrap(name: str) -> Scope:
+def bootstrap(name: str, *, trials: bool = False) -> Scope:
     """Create an empty, randomly named preview namespace within this smoke cluster only."""
     namespace = "finops-test-" + secrets.token_hex(8)
     manifest = (cluster.ROOT / "infra" / "safety" / "preview.yaml").read_text(encoding="utf-8")
+    if trials:
+        # The preview identity always requires dryRun. The separate runner is
+        # installed with its own admission policy and namespace-scoped role.
+        manifest = manifest.replace(
+            "request.dryRun == true &&",
+            "(request.dryRun == true || request.userInfo.username == "
+            "'system:serviceaccount:SANDBOX:trial-runner') &&",
+        )
     cluster.kubectl(
         name, "create", "--validate=strict", "-f", "-", stdin=manifest.replace("SANDBOX", namespace)
     )
@@ -42,22 +84,7 @@ def bootstrap(name: str) -> Scope:
         ("create", "deployments.apps", cluster.NAMESPACE),
         ("create", "deployments.apps", "kube-system"),
     ):
-        cmd = cluster.kubectl_command(
-            name,
-            "auth",
-            "can-i",
-            verb,
-            resource,
-            "-n",
-            ns,
-            "--as",
-            f"system:serviceaccount:{namespace}:preview",
-        )
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=15, env=cluster.tool_environment()
-        )
-        if result.returncode != 1 or result.stdout.strip() != "no":
-            raise Blocked("excessive_rbac")
+        verify_denied(name, scope, "preview", verb, resource, ns)
     return scope
 
 

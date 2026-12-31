@@ -81,7 +81,7 @@ spec:
             sizeLimit: 1Gi
           {{- else }}
           args:
-            - --namespaces=finops-bench
+            - --namespaces=finops-bench{{ if $.Values.trialNamespace }},{{ $.Values.trialNamespace }}{{ end }}
             - --resources=pods
           readinessProbe:
             tcpSocket: {port: http}

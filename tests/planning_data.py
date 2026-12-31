@@ -38,7 +38,7 @@ def fixture_spec() -> dict[str, object]:
                 "containers": [
                     {
                         "name": "invoice",
-                        "image": "cloudshift.local/invoice:v2",
+                        "image": "cloudshift.local/invoice:v3",
                         "securityContext": {"allowPrivilegeEscalation": False},
                         "resources": resources,
                     }
@@ -48,7 +48,9 @@ def fixture_spec() -> dict[str, object]:
     }
 
 
-def example(*, reset: bool = False) -> tuple[Scan, StoredWorkload, PlanningEvidence]:
+def example(
+    *, reset: bool = False, source_cpu: bool = False
+) -> tuple[Scan, StoredWorkload, PlanningEvidence]:
     # Keep the collection order and freshness checks meaningful with a real API clock.
     stamp = (int(datetime.now(UTC).timestamp()) - 20) // 60 * 60
     end = datetime.fromtimestamp(stamp, UTC)
@@ -89,7 +91,7 @@ def example(*, reset: bool = False) -> tuple[Scan, StoredWorkload, PlanningEvide
         image_id="fixture",
         restarts=0,
     )
-    raw = selectors(identity)
+    raw = selectors(identity, source_cpu=source_cpu)
     values = {
         "cpu_usage": 0.1,
         "memory_working_set": 40 * MIB,
@@ -118,8 +120,12 @@ def example(*, reset: bool = False) -> tuple[Scan, StoredWorkload, PlanningEvide
                 return [
                     Series(metric={"le": str(bound)}, values=points) for bound in LATENCY_BOUNDS
                 ]
-        if key == "cpu":
+        if key in ("cpu", "cpu_source", "process_cpu"):
             points = [(t, i * 0.5) for i, t in enumerate(times)]
+            if key == "cpu_source":
+                points = points[::3]
+            if key == "cpu" and source_cpu:
+                points = [(t, (i // 3) * 1.5) for i, t in enumerate(times)]
             if reset:
                 points[-1] = (times[-1], 0.0)
         elif key == "last_seen":
@@ -135,7 +141,7 @@ def example(*, reset: bool = False) -> tuple[Scan, StoredWorkload, PlanningEvide
         patch("cloudshift.evidence.time.time", return_value=stamp + 12),
         httpx2.Client(trust_env=False) as client,
     ):
-        obs = collect(client, identity, stamp, seconds=120)
+        obs = collect(client, identity, stamp, seconds=120, source_cpu=source_cpu)
     hourly = price(Decimal("0.5"), Decimal(256 * MIB))
     total = prorate(hourly, 120)
     reported = Charges(cpu=Decimal("0.00052"), memory=Decimal("0.00003"), total=Decimal("0.00055"))

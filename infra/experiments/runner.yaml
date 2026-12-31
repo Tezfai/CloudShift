@@ -1,0 +1,101 @@
+# Installed only on a disposable experiment cluster, never on a preview-only cluster.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  namespace: SANDBOX
+  name: trial-runner
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: SANDBOX
+  name: trial-runner
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["invoice"]
+    verbs: ["get", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  namespace: SANDBOX
+  name: trial-runner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: trial-runner
+subjects:
+  - kind: ServiceAccount
+    namespace: SANDBOX
+    name: trial-runner
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: SANDBOX
+  name: invoice
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: invoice
+  ports:
+    - name: http
+      port: 80
+      nodePort: 30080
+      targetPort: http
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: SANDBOX-bounds
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments"]
+  matchConditions:
+    - name: trial-only
+      expression: "request.namespace == 'SANDBOX' && request.userInfo.username == 'system:serviceaccount:SANDBOX:trial-runner'"
+  variables:
+    - name: pod
+      expression: object.spec.template.spec
+    - name: app
+      expression: variables.pod.containers[0]
+  validations:
+    - expression: >-
+        request.operation == 'CREATE' && object.metadata.name == 'invoice' &&
+        object.spec.replicas == 1 && variables.pod.containers.size() == 1 &&
+        variables.pod.automountServiceAccountToken == false &&
+        (!has(variables.pod.serviceAccountName) || variables.pod.serviceAccountName == 'default') &&
+        !has(variables.pod.initContainers) && !has(variables.pod.volumes) &&
+        variables.app.name == 'invoice' && variables.app.image == 'cloudshift.local/invoice:v3' &&
+        !has(variables.app.command) && !has(variables.app.args) &&
+        !has(variables.app.envFrom) && !has(variables.app.env) &&
+        variables.app.securityContext.allowPrivilegeEscalation == false &&
+        variables.app.securityContext.readOnlyRootFilesystem == true &&
+        ((variables.app.resources.requests.cpu == '500m' &&
+        variables.app.resources.requests.memory == '256Mi') ||
+        (variables.app.resources.requests.cpu == 'REVIEWED_CPU' &&
+        variables.app.resources.requests.memory == 'REVIEWED_MEMORY'))
+      message: Only the bounded local invoice trial is permitted
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: SANDBOX-bounds
+spec:
+  policyName: SANDBOX-bounds
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: SANDBOX

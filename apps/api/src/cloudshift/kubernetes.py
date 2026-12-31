@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 import httpx2
 
 from cloudshift.inventory import Cluster, Object, Scan, project
-from cloudshift.services import QueryError, read
+from cloudshift.services import QueryError, read, unique_fields
 
 NAMESPACE = "finops-bench"
 RESOURCES = (
@@ -22,7 +22,7 @@ def _lists(client: httpx2.Client) -> list[list[Object]]:
     uids: set[str] = set()
     for version, resource, kind in RESOURCES:
         path = f"apis/{version}/namespaces/{NAMESPACE}/{resource}"
-        payload = json.loads(read(client, "Kubernetes", path, {}))
+        payload = json.loads(read(client, "Kubernetes", path, {}), object_pairs_hook=unique_fields)
         if (
             payload["apiVersion"] != version
             or payload["kind"] != f"{kind}List"
@@ -82,5 +82,5 @@ def capture(client: httpx2.Client, cluster: Cluster) -> Scan:
             if attempt < 2:
                 time.sleep(0.25 * 2**attempt)
         raise QueryError("Inventory changed during collection")
-    except (AttributeError, KeyError, ArithmeticError, TypeError, ValueError):
+    except (AttributeError, KeyError, ArithmeticError, TypeError, ValueError, RecursionError):
         raise QueryError("Invalid Kubernetes inventory response") from None

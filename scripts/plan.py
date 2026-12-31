@@ -13,7 +13,7 @@ import httpx2
 import psycopg
 from fastapi.testclient import TestClient
 from pydantic import AwareDatetime, HttpUrl, ValidationError
-from scripts import cluster, cost, inventory, observe
+from scripts import cluster, cost, inventory, observe, workstation
 
 from cloudshift import evidence, opencost
 from cloudshift.config import InventorySettings, Settings
@@ -70,26 +70,47 @@ def invoice(scan: Scan) -> Workload:
     return matches[0]
 
 
-def collect(name: str, prom: httpx2.Client, endpoints: Settings) -> tuple[Scan, PlanningEvidence]:
+def collect(
+    name: str,
+    prom: httpx2.Client,
+    endpoints: Settings,
+    *,
+    monitor_host: bool = False,
+    batch: bool = False,
+) -> tuple[Scan, PlanningEvidence]:
     cost.wait_for_prices(name, prom)
     before = inventory.collect(name)
     source = invoice(before)
     identity = observe.identity(name)
     # Cover both edges of one complete OpenCost window, including Job startup time.
-    start = ((int(time.time()) + 15) // opencost.RESOLUTION + 1) * opencost.RESOLUTION
+    start = (
+        (int(time.time()) + (30 if batch else 15)) // opencost.RESOLUTION + 1
+    ) * opencost.RESOLUTION
     end = start + opencost.SECONDS
     print("Waiting for two aligned minutes of priced invoice traffic...", flush=True)
-    time.sleep(max(0, start - 11 - time.time()))
+    time.sleep(max(0, start - (24 if batch else 11) - time.time()))
     first = worker(name)
-    traffic = observe.drive(name, extended=True)
-    time.sleep(max(0, end + 11 - time.time()))
-    obs = evidence.collect(prom, identity, end, seconds=opencost.SECONDS)
+    with workstation.monitor(monitor_host, start, opencost.SECONDS) as samples:
+        traffic = observe.drive(name, extended=True, batch_start=start if batch else None)
+        if batch and not traffic.profile:
+            raise RuntimeError("Unexpected planning traffic")
+        time.sleep(max(0, end + 11 - time.time()))
+    obs = evidence.collect(prom, identity, end, seconds=opencost.SECONDS, source_cpu=True)
     last = worker(name)
+    cost_issue = None
     try:
         prices = cost.api_snapshot(endpoints)
-    except opencost.IncompleteAllocation:
+    except opencost.IncompleteAllocation as exc:
         prices = None
+        cost_issue = exc.issue
     after = inventory.collect(name, bootstrap=False)
+    if monitor_host:
+        workstation.check_planning_window(
+            tuple(samples),
+            start,
+            opencost.SECONDS,
+            cluster.ROOT / ".local" / "plans" / f"{after.id}.host.json",
+        )
     target = invoice(after)
     if before.cluster != after.cluster or before.namespace != after.namespace:
         raise RuntimeError("Inventory scope changed during measurement")
@@ -102,6 +123,7 @@ def collect(name: str, prom: httpx2.Client, endpoints: Settings) -> tuple[Scan, 
         workload_changed=changed,
         observation=obs,
         cost=prices,
+        cost_issue=cost_issue,
         traffic=traffic,
         host=capacity(first, last),
     )
@@ -162,7 +184,10 @@ def review(bundle: PlanningEvidence) -> Review:
         results = []
         reviewed_at = datetime.now(UTC)
         for _ in range(2):
-            response = api.post(path + "/analyze", json={"profile": "stable"})
+            response = api.post(
+                path + "/analyze",
+                json={"profile": "bursty" if bundle.traffic.profile else "stable"},
+            )
             response.raise_for_status()
             results.append(Decision.model_validate_json(response.content))
     if results[0] != results[1] or results[0].evidence_id != bundle.evidence_id:
@@ -170,14 +195,16 @@ def review(bundle: PlanningEvidence) -> Review:
     return Review(reviewed_at=reviewed_at, workload=workload, evidence=bundle, decision=results[0])
 
 
-def measure(name: str, settings: InventorySettings) -> Review:
+def measure(
+    name: str, settings: InventorySettings, *, monitor_host: bool = False, batch: bool = False
+) -> Review:
     with (
         observe.forward(name) as prom,
         observe.forward(name, "opencost", 9003) as oc,
         httpx2.Client(base_url=prom, timeout=6, trust_env=False) as metrics,
     ):
         endpoints = Settings(prometheus_url=HttpUrl(prom), opencost_url=HttpUrl(oc))
-        scan, bundle = collect(name, metrics, endpoints)
+        scan, bundle = collect(name, metrics, endpoints, monitor_host=monitor_host, batch=batch)
     save(settings.inventory_database_url, scan)
     save_evidence(settings.inventory_database_url, bundle)
     report = review(bundle)

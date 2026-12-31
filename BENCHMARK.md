@@ -1,5 +1,96 @@
 # Workload measurements
 
+## Controlled comparison
+
+Explore these ten trials in the [read-only dashboard](README.md#review-saved-experiments) or inspect the [de-identified summary](benchmarks/results/phase-9-invoice.json). The public summary omits the private records needed for a full replay. The dashboard’s synthetic memory spike is a separate policy example and contributes no measurements here.
+
+**Inconclusive. Keep the current requests.** In the latest completed comparison, Linux k6 ran on the local kind network from 10:48 to 12:23 UTC on 28 December 2026. Both baseline stability checks and the p99 regression check passed. The upper bound for p95 exceeded the 15% limit by 0.81 percentage points.
+
+| Five trials per setting | Baseline | Candidate |
+| --- | ---: | ---: |
+| CPU and memory requests | 500m, 256 MiB | 250m, 128 MiB |
+| Correct measured responses | 12,000 | 12,000 |
+| Median trial p95 | 2.86 ms | 3.16 ms |
+| Median trial p99 | 4.36 ms | 4.45 ms |
+| Modeled allocation over 25 measured minutes | $0.00690 | $0.00345 |
+
+| Client latency | Baseline variation | Mean paired change | 95% interval for the mean change |
+| --- | ---: | ---: | ---: |
+| p95 | 5.59% | +3.32% | −9.18% to +15.81% |
+| p99 | 4.89% | +2.05% | −8.61% to +12.71% |
+
+All five candidate trials met the absolute service limits. Paired p95 changes ranged from −11.43% to +13.93%. The interval reflects uncertainty about the mean across five pairs. It includes both zero and changes above the permitted regression.
+
+All 610 Windows readings were present. Peak five-second CPU utilization was 25.13% and peak physical memory use was 92.23%. A separate baseline smoke test earlier that day completed 960 measured responses but reached 96.33% RAM and was invalidated. No smoke samples entered the comparison.
+
+There were no errors, drops, restarts, OOM events, scheduling failures or observed throttling. The 50% allocation difference uses synthetic rates and includes OpenCost rounding. Node consolidation and billed savings remain unmeasured.
+
+Three subsequent v5 attempts stopped early on request timing, Windows memory pressure and incomplete allocation evidence, respectively. None yielded five valid pairs. Their samples are excluded from the completed comparisons.
+
+### Earlier comparisons
+
+From 04:32 to 06:07 UTC on 28 December 2026 the first Linux bridge comparison recorded median baseline and candidate p95 of 1.84 and 1.97 ms, and p99 of 2.46 and 2.45 ms. Baseline variation was 9.11% and 9.74% respectively. Mean paired changes were +7.25% for p95 (−14.04% to +28.55%) and +13.66% for p99 (−32.18% to +59.51%). The fifth pair recorded candidate p99 of 3.73 ms against 2.08 ms. The result was inconclusive.
+
+On 27–28 December 2026 UTC, the original ten trials used a host loopback port on the kind worker. Median baseline and candidate p95 were 6.19 and 6.52 ms. Their median p99 values were 10.90 and 12.12 ms. The paired 95% intervals spanned −40.17% to +75.00% for p95 and −48.01% to +154.36% for p99. Baseline p99 variation reached 41.32%. The first pair measured 55.87 ms on the candidate versus 19.01 ms on the baseline. That comparison remains inconclusive. All three comparisons were analyzed separately.
+
+### Protocol
+
+**Version 6 has one [baseline diagnostic](#baseline-smoke-results).** The completed comparisons used five adjacent pairs and a lighter, steady workload. Their results remain separate. In the last completed comparison, 390 of 590 CPU counter differences were zero under sustained traffic. The reduction cap determined both request values. The latency intervals came from independent client measurements.
+
+The [invoice harness](README.md#test-the-experiment-harness) now uses the same Linux k6 client path on both host types. Each minute contains 20 seconds at 4 requests/s, 20 seconds at 16/s and another 20 seconds at 4/s. Burst requests arrive in pairs that compete for one handler. Each request processes 32,768 lines. This exercises application queueing. It does not establish performance under node-wide CPU contention or representative production demand.
+
+Each comparison arm uses a fresh pod, two minutes of warm-up, five minutes of measurement and one minute of cooldown. The runner validates every payload and dispatch offset, including both requests in a burst pair. Dispatch must occur in the first 62.5 ms of its scheduled tick. Warm-up and measured requests must finish in their own windows. A successful request needs a positive duration consistent with the recorded dispatch and completion, allowing one millisecond for timestamp precision. The absolute latency limits apply to steady and burst requests separately and to all requests together. Regression intervals use whole-arm client percentiles.
+
+Prometheus usage and OpenCost allocation must cover the same pod and window. CPU rates use elapsed time between distinct cAdvisor updates, checked against five-second scrapes and invoice process CPU time. Missing or inconsistent data blocks sizing. Windows and native Linux hosts record CPU and RAM every five seconds, including both endpoints. Missing readings, CPU at or above 90%, RAM at or above 95%, dropped iterations or changed workload identity invalidate a comparison.
+
+[Calibration](README.md#check-baseline-stability) pairs ten fresh baseline pods without reuse. Using the larger sample standard deviation of the paired p95 and p99 percentage changes, the runner picks the smallest count from 5 to 12 pairs with estimated 95% interval half-width at most 7.5 percentage points. If no count fits, memory reserve is insufficient or either baseline coefficient of variation exceeds 15%, comparison is blocked. The count is fixed before approval. This planning estimate cannot guarantee precision on fresh pods.
+
+The following limits are provisional for the local invoice example. They are independent of any production SLO.
+
+| Check | Requirement |
+| --- | --- |
+| Measured traffic | 2,400 correct responses per trial, zero errors |
+| Client latency | p95 at most 50 ms and p99 at most 100 ms |
+| Workload health | At most 5% throttled periods, zero OOMs, restarts or scheduling failures |
+| Modeled allocation | Lower total CPU and memory allocation across equal measured durations |
+| Regression | Upper end of each paired 95% interval at most 15% for p95 and p99 |
+
+For each pair the harness computes the percentage change from its baseline quantile. It reports the mean, median, sample standard deviation and a [two-sided Student t interval](https://www.itl.nist.gov/div898/handbook/eda/section3/eda352.htm) with one degree of freedom fewer than the number of pairs. This small-sample estimate assumes independent, approximately normal paired changes. It cannot establish fleet-wide behavior. A noisy baseline (coefficient of variation above 15%) or an interval straddling the tolerance prevents acceptance. A clear regression or hard candidate violation rejects the proposal. Missing or incomparable data is invalid. A baseline smoke run alone produces no savings verdict.
+
+### Baseline stability on the kind network
+
+In a [separate calibration](README.md#check-baseline-stability) on 28 December 2026 UTC, Linux k6 sent requests directly to the kind worker over Docker's bridge. Five fresh baseline pods used the same requests, rate, timings and health checks as the comparison. All 12,000 measured invoices were correct with no drops.
+
+| Client metric | Five baseline percentiles, in order (ms) | Coefficient of variation | Limit |
+| --- | --- | ---: | ---: |
+| p95 | 1.733, 1.603, 1.518, 1.645, 1.584 | 4.92% | 15% |
+| p99 | 2.314, 2.225, 2.130, 2.307, 2.049 | 5.19% | 15% |
+
+**The baseline passed the stability check.** This calibration preceded the controlled comparison on the same path. Its samples were kept separate. The results cannot isolate the cause of the earlier variation.
+
+### Baseline smoke results
+
+**29 December 2026, 23:39–23:41 UTC.** The v6 Windows diagnostic measured one unchanged invoice pod at 500m CPU and 256 MiB. All 480 warm-up and 960 measured requests completed. No drops, errors, restarts or throttling were observed.
+
+| Traffic | Measured requests | Client p95 | Client p99 |
+| --- | ---: | ---: | ---: |
+| Steady | 320 | 7.04 ms | 10.27 ms |
+| Burst | 640 | 12.02 ms | 14.95 ms |
+| Overall | 960 | 11.27 ms | 14.52 ms |
+
+The service averaged 48.18m CPU and peaked at 15.39 MiB of working memory. There were seven distinct counter updates across 24 scrapes. OpenCost matched the pod and window at a modeled $0.00055. **Inconclusive for readiness.** All 25 Windows samples exceeded the 90% RAM reserve, with a peak of 93.66%. None reached the 95% invalidation threshold. Offline replay reproduced the result. This single baseline establishes neither long-run stability nor savings.
+
+#### Earlier smoke tests
+
+On 27 December 2026, k6 v2.4.0 measured the unchanged invoice workload on two fresh kind clusters. Each run made 240 warm-up requests and 960 measured requests at 8/s, with zero drops or errors. Both two-minute OpenCost allocations were $0.00055 at the synthetic rates below.
+
+| UTC window | Client path | p95 | p99 | Baseline verdict |
+| --- | --- | ---: | ---: | --- |
+| 07:31–07:33 | kubectl port forward | 66.34 ms | 143.35 ms | Failed both latency limits |
+| 21:54–21:56 | Worker loopback mapping | 8.95 ms | 35.98 ms | Passed |
+
+Both verdicts reproduced offline. These separate runs used different network paths and cannot establish a workload speedup or support a savings estimate.
+
 ## Request planning on the invoice fixture
 
 The [planning check](README.md#review-a-request-change) completed 1,120 synthetic requests. The measured window ran from 20:34 to 20:36 UTC on 26 December 2026. One local invoice replica handled 8.00 requests/s with 1.49 ms p95 handler latency, zero errors and no restarts. The planner used 23 CPU intervals and 24 memory samples.

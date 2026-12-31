@@ -17,6 +17,14 @@ data:
             labels:
               namespace: finops-bench
               service: invoice
+{{- if .Values.trialNamespace }}
+      - job_name: invoice-trial
+        static_configs:
+          - targets: ["invoice.{{ .Values.trialNamespace }}.svc.cluster.local:80"]
+            labels:
+              namespace: {{ .Values.trialNamespace }}
+              service: invoice
+{{- end }}
       - job_name: kube-state-metrics
         static_configs:
           - targets: ["kube-state-metrics:8080"]
@@ -45,5 +53,26 @@ data:
               node: {{ .Values.worker | quote }}
         metric_relabel_configs:
           - source_labels: [namespace, container]
-            regex: "finops-bench;invoice"
+            regex: "(finops-bench{{ if .Values.trialNamespace }}|{{ .Values.trialNamespace }}{{ end }});invoice"
             action: keep
+      # Preserve distinct cAdvisor updates separately from the five-second scrape audit.
+      # Rename before ingestion so OpenCost never counts this second stream twice.
+      - job_name: invoice-cpu-source
+        scheme: https
+        metrics_path: /metrics/cadvisor
+        honor_timestamps: true
+        authorization:
+          credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        tls_config:
+          ca_file: /etc/prometheus/kubelet.crt
+          server_name: {{ .Values.worker | quote }}
+        static_configs:
+          - targets: ["{{ .Values.address }}:10250"]
+            labels:
+              node: {{ .Values.worker | quote }}
+        metric_relabel_configs:
+          - source_labels: [__name__, namespace, container, cpu]
+            regex: "container_cpu_usage_seconds_total;(finops-bench{{ if .Values.trialNamespace }}|{{ .Values.trialNamespace }}{{ end }});invoice;total"
+            action: keep
+          - target_label: __name__
+            replacement: cloudshift_source_cpu_seconds_total

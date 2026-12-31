@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from datetime import UTC, datetime
-from decimal import ROUND_CEILING, Decimal
+from decimal import ROUND_CEILING, Decimal, localcontext
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4, uuid5
 
@@ -109,26 +109,32 @@ _BINARY = {f"{unit}i": 1024**i for i, unit in enumerate("KMGTPE", 1)}
 
 def quantity(raw: str, *, cpu: bool) -> int:
     """Return whole millicores or bytes. Reject unsupported CPU precision."""
+    if len(raw) > 32 or not raw.isascii():
+        raise ValueError("Invalid Kubernetes quantity")
     match = re.fullmatch(r"(\d+(?:\.\d*)?|\.\d+)([a-zA-Z]*|[eE][+-]?\d+)", raw)
-    if not match or len(raw) > 32:
+    if not match:
         raise ValueError("Invalid Kubernetes quantity")
     number, suffix = match.groups()
-    value = Decimal(number)
-    if suffix in _BINARY:
-        value *= _BINARY[suffix]
-    elif suffix in _DECIMAL:
-        value = value.scaleb(_DECIMAL[suffix])
-    elif re.fullmatch(r"[eE][+-]?\d{1,2}", suffix):
-        value = value.scaleb(int(suffix[1:]))
-    else:
-        raise ValueError("Unknown quantity suffix")
-    if cpu:
-        value *= 1000
-        if value != value.to_integral_value():
-            raise ValueError("CPU precision below a millicore")
-    if value > 2**63 - 1:
-        raise ValueError("Quantity out of range")
-    return int(value.to_integral_value(rounding=ROUND_CEILING))
+    # Keep all input digits through binary-unit and millicore scaling. A
+    # rounded intermediate could hide fractional CPU or round memory down.
+    with localcontext() as ctx:
+        ctx.prec = 64
+        value = Decimal(number)
+        if suffix in _BINARY:
+            value *= _BINARY[suffix]
+        elif suffix in _DECIMAL:
+            value = value.scaleb(_DECIMAL[suffix])
+        elif re.fullmatch(r"[eE][+-]?\d{1,2}", suffix):
+            value = value.scaleb(int(suffix[1:]))
+        else:
+            raise ValueError("Unknown quantity suffix")
+        if cpu:
+            value *= 1000
+            if value != value.to_integral_value():
+                raise ValueError("CPU precision below a millicore")
+        if value > 2**63 - 1:
+            raise ValueError("Quantity out of range")
+        return int(value.to_integral_value(rounding=ROUND_CEILING))
 
 
 def resources(values: dict[str, str]) -> Resources:

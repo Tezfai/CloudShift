@@ -1,14 +1,17 @@
 """A short, attributable observation for one stable invoice pod on the local fixture."""
 
 import math
+import re
 import time
 from datetime import UTC, datetime
 from itertools import pairwise
-from typing import Literal
+from statistics import fmean
+from typing import Annotated, Literal
 
 import httpx2
-from pydantic import AwareDatetime, BaseModel, Field, FiniteFloat
+from pydantic import AwareDatetime, BaseModel, Field, StrictInt
 
+from cloudshift.cpu import MAX_SOURCE_GAP, CpuEvidence, trace, valid_counter
 from cloudshift.prometheus import Series, query
 
 INTERVAL = 5
@@ -36,10 +39,18 @@ LATENCY_BOUNDS = frozenset(
 )
 
 
+# Wire-format conversions belong in the adapters. Persisted observations must
+# contain numbers, never flags or strings that happen to convert to numbers.
+Sample = Annotated[float, Field(strict=True, allow_inf_nan=False)]
+
+
 class Traffic(BaseModel):
-    completed: int
-    elapsed: FiniteFloat
-    end: FiniteFloat
+    completed: StrictInt
+    elapsed: Sample
+    end: Sample
+    profile: Literal["invoice-32768-fan-in-v1"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 class Identity(BaseModel):
@@ -48,14 +59,14 @@ class Identity(BaseModel):
     pod: str = Field(pattern=r"^invoice-[a-z0-9-]+$")
     pod_uid: str = Field(pattern=r"^[a-f0-9-]+$")
     image_id: str
-    restarts: int
+    restarts: StrictInt
 
 
 class Coverage(BaseModel):
     query: str
-    series_count: int
-    sample_count: int
-    missing_sample_ratio: float
+    series_count: StrictInt
+    sample_count: StrictInt
+    missing_sample_ratio: Sample
     last_sample_at: AwareDatetime | None
     issues: list[str]
 
@@ -63,14 +74,19 @@ class Coverage(BaseModel):
 class Measurement(BaseModel):
     unit: str
     query: str
-    value: FiniteFloat | None
+    value: Sample | None
 
 
 class UsageSamples(BaseModel):
-    """CPU deltas per actual scrape interval and memory working-set samples."""
+    """CPU per distinct source interval (per scrape on legacy records) and working set."""
 
-    cpu_millicores: list[FiniteFloat]
-    memory_bytes: list[FiniteFloat]
+    cpu_millicores: list[Sample]
+    memory_bytes: list[Sample]
+    # Omit absent timestamps so historical planning evidence keeps its original digest.
+    cpu_scrape_offsets_ms: list[StrictInt] | None = Field(
+        default=None, exclude_if=lambda offsets: offsets is None
+    )
+    cpu_evidence: CpuEvidence | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Observation(BaseModel):
@@ -79,7 +95,7 @@ class Observation(BaseModel):
     window_start: AwareDatetime
     window_end: AwareDatetime
     collected_at: AwareDatetime
-    scrape_interval_seconds: int = INTERVAL
+    scrape_interval_seconds: StrictInt = INTERVAL
     coverage: dict[str, Coverage]
     measurements: dict[str, Measurement]
     usage: UsageSamples | None = None
@@ -90,11 +106,74 @@ class Observation(BaseModel):
         return not self.issues
 
 
+def consistent_usage(
+    obs: Observation, seconds: int, values: dict[str, float], *, require_timing: bool = False
+) -> bool:
+    """Reconcile avg_over_time and the feasible range of Prometheus counter extrapolation."""
+    usage = obs.usage
+    if not usage or not math.isclose(fmean(usage.memory_bytes), values["memory_working_set"]):
+        return False
+    rates = usage.cpu_millicores
+    offsets = usage.cpu_scrape_offsets_ms
+    if usage.cpu_evidence is not None:
+        source = usage.cpu_evidence
+        try:
+            if rates != source.rates(seconds):
+                return False
+        except ValueError:
+            return False
+        if offsets != [t for t, _ in source.scrapes]:
+            return False
+        for key, points in (
+            ("cpu", source.scrapes),
+            ("cpu_source", source.source),
+            ("process_cpu", source.process),
+        ):
+            check = obs.coverage.get(key)
+            if (
+                not check
+                or not check.last_sample_at
+                or check.sample_count != len(points)
+                or round((check.last_sample_at - obs.window_start).total_seconds() * 1000)
+                != points[-1][0]
+            ):
+                return False
+        (start, a), (finish, b) = source.source[0], source.source[-1]
+        low, high = (b - a) * 1000 / seconds, (b - a) * 1_000_000 / (finish - start)
+    elif "cpu_source" in obs.coverage:
+        return False
+    elif offsets is None:
+        # Older records contain interval rates only. Bound both edge gaps conservatively.
+        if require_timing or seconds <= 2 * MAX_GAP:
+            return False
+        total = math.fsum(rates)
+        low = total * MIN_GAP / seconds
+        high = min(max(rates), total * MAX_GAP / (seconds - 2 * MAX_GAP))
+    else:
+        last = obs.coverage["cpu"].last_sample_at
+        if (
+            len(offsets) != len(rates) + 1
+            or not 0 < offsets[0] <= MAX_GAP * 1000
+            or not 0 <= seconds * 1000 - offsets[-1] <= MAX_GAP * 1000
+            or last is None
+            or offsets[-1] != round((last - obs.window_start).total_seconds() * 1000)
+        ):
+            return False
+        gaps = [(b - a) / 1000 for a, b in pairwise(offsets)]
+        if any(not MIN_GAP <= gap <= MAX_GAP for gap in gaps):
+            return False
+        delta = math.fsum(rate * gap for rate, gap in zip(rates, gaps, strict=True))
+        low, high = delta / seconds, delta / math.fsum(gaps)
+    mean = values["cpu_usage"] * 1000
+    return low * (1 - 1e-7) <= mean <= high * (1 + 1e-7)
+
+
 def coverage(expression: str, rows: list[Series], end: float, *, seconds: int = WINDOW) -> Coverage:
     """Inspect actual samples. A range query with a fixed step can conceal missed scrapes."""
     issues: set[str] = set()
     expected = seconds // INTERVAL
     metric = expression.partition("{")[0]
+    source = metric == "cloudshift_source_cpu_seconds_total"
     if metric == "http_request_duration_seconds_bucket":
         try:
             buckets = {float(row.metric["le"]): row.values or [] for row in rows}
@@ -119,7 +198,7 @@ def coverage(expression: str, rows: list[Series], end: float, *, seconds: int = 
     for row in rows:
         points = row.values or []
         lengths.append(len(points))
-        if len(points) > expected:
+        if len(points) > expected + int(source):
             issues.add("excess_samples")
         if not points:
             issues.add("empty")
@@ -129,9 +208,12 @@ def coverage(expression: str, rows: list[Series], end: float, *, seconds: int = 
             issues.add("outside_window")
             continue
         latest.append(times[-1])
-        if end - times[-1] > MAX_GAP:
+        if end - times[-1] > (MAX_SOURCE_GAP if source else MAX_GAP):
             issues.add("stale")
-        if times[0] - (end - seconds) > MAX_GAP or any(
+        if source:
+            if not valid_counter(trace(points, end - seconds), seconds, source=True):
+                issues.add("source_gap")
+        elif times[0] - (end - seconds) > MAX_GAP or any(
             not MIN_GAP <= b - a <= MAX_GAP for a, b in pairwise(times)
         ):
             issues.add("scrape_gap")
@@ -159,7 +241,8 @@ def coverage(expression: str, rows: list[Series], end: float, *, seconds: int = 
         ):
             issues.add("container_restarted")
     samples = min(lengths, default=0)
-    missing = max(0, expected - samples) / expected
+    minimum = max(2, seconds // 20) if source else expected
+    missing = max(0, minimum - samples) / minimum
     if missing:
         issues.add("missing_samples")
     return Coverage(
@@ -172,11 +255,20 @@ def coverage(expression: str, rows: list[Series], end: float, *, seconds: int = 
     )
 
 
-def selectors(identity: Identity) -> dict[str, str]:
-    target = f'namespace="finops-bench",pod="{identity.pod}",container="invoice"'
+def check_namespace(namespace: str) -> None:
+    if namespace != "finops-bench" and not re.fullmatch("finops-test-[0-9a-f]{16}", namespace):
+        raise ValueError("Unexpected measurement namespace")
+
+
+def selectors(
+    identity: Identity, namespace: str = "finops-bench", *, source_cpu: bool = False
+) -> dict[str, str]:
+    check_namespace(namespace)
+    target = f'namespace="{namespace}",pod="{identity.pod}",container="invoice"'
     cadvisor = f'job="kubelet",{target}'
     state = f'job="kube-state-metrics",{target},uid="{identity.pod_uid}"'
-    app = 'job="invoice",namespace="finops-bench",service="invoice"'
+    app_job = "invoice" if namespace == "finops-bench" else "invoice-trial"
+    app = f'job="{app_job}",namespace="{namespace}",service="invoice"'
     expressions = {
         "cpu": f'container_cpu_usage_seconds_total{{{cadvisor},cpu="total"}}',
         "memory": f"container_memory_working_set_bytes{{{cadvisor}}}",
@@ -189,7 +281,13 @@ def selectors(identity: Identity) -> dict[str, str]:
         "errors": f"http_request_errors_total{{{app}}}",
         "latency": f"http_request_duration_seconds_bucket{{{app}}}",
     }
-    for job in ("invoice", "kube-state-metrics", "kubelet"):
+    if source_cpu:
+        expressions["cpu_source"] = (
+            f'cloudshift_source_cpu_seconds_total{{job="invoice-cpu-source",{target},cpu="total"}}'
+        )
+        expressions["process_cpu"] = f"invoice_process_cpu_seconds{{{app}}}"
+        expressions["up_invoice-cpu-source"] = 'up{job="invoice-cpu-source"}'
+    for job in (app_job, "kube-state-metrics", "kubelet"):
         expressions[f"up_{job}"] = f'up{{job="{job}"}}'
     for kind in ("request", "limit"):
         for resource, unit in (("cpu", "core"), ("memory", "byte")):
@@ -205,7 +303,7 @@ def queries(raw: dict[str, str], seconds: int = WINDOW) -> dict[str, tuple[str, 
 
     throughput = rate("requests")
     results = {
-        "cpu_usage": ("cores", rate("cpu")),
+        "cpu_usage": ("cores", rate("cpu_source" if "cpu_source" in raw else "cpu")),
         "memory_working_set": ("bytes", f"avg_over_time({raw['memory']}[{seconds}s])"),
         "throttle_fraction": ("fraction", f"{rate('throttled')} / {rate('periods')}"),
         "oom_events": ("count", f"increase({raw['oom']}[{seconds}s])"),
@@ -226,12 +324,21 @@ def queries(raw: dict[str, str], seconds: int = WINDOW) -> dict[str, tuple[str, 
 
 
 def collect(
-    client: httpx2.Client, identity: Identity, end: float, *, seconds: int = WINDOW
+    client: httpx2.Client,
+    identity: Identity,
+    end: float,
+    *,
+    seconds: int = WINDOW,
+    namespace: str = "finops-bench",
+    source_cpu: bool = False,
 ) -> Observation:
     if seconds < 2 * INTERVAL or seconds % INTERVAL:
         raise ValueError("Expected a window of at least two whole scrape intervals")
-    raw = selectors(identity)
+    raw = selectors(identity, namespace, source_cpu=source_cpu)
+    counters: dict[str, list[tuple[float, float]]] = {}
+    source: CpuEvidence | None = None
     cpu: list[float] = []
+    cpu_offsets: list[int] = []
     memory: list[float] = []
     inputs: dict[str, Coverage] = {}
     gauges: dict[str, float] = {}
@@ -248,12 +355,14 @@ def collect(
         if inputs[key].issues:
             continue
         points = rows[0].values or []
-        if key in ("cpu", "requests"):
+        if source_cpu and key in ("cpu", "cpu_source", "process_cpu"):
+            counters[key] = points
+        if key in ("cpu_source" if source_cpu else "cpu", "requests"):
             # With no resets, edge extrapolation can only place the window
             # rate between the full-window and sampled-span mean rates.
             (start, first), (stop, last) = points[0], points[-1]
             delta = last - first
-            metric = "cpu_usage" if key == "cpu" else "throughput"
+            metric = "throughput" if key == "requests" else "cpu_usage"
             rate_bounds[metric] = (delta / seconds, delta / (stop - start))
         if key == "restarts" or key.endswith(("_request", "_limit")):
             gauges[key] = points[-1][1]
@@ -264,6 +373,9 @@ def collect(
                 row.values or [] for row in rows if float(row.metric["le"]) == math.inf
             )
         elif key == "cpu":
+            cpu_offsets = [round((t - (end - seconds)) * 1000) for t, _ in points]
+            if source_cpu:
+                continue
             for (t0, v0), (t1, v1) in pairwise(points):
                 rate = (v1 - v0) * 1000 / (t1 - t0)
                 if rate < 0 or not math.isfinite(rate):
@@ -272,6 +384,16 @@ def collect(
                 cpu.append(rate)
         elif key == "memory":
             memory = [value for _, value in points]
+    if source_cpu and len(counters) == 3:
+        source = CpuEvidence(
+            source=trace(counters["cpu_source"], end - seconds),
+            scrapes=trace(counters["cpu"], end - seconds),
+            process=trace(counters["process_cpu"], end - seconds),
+        )
+        try:
+            cpu = source.rates(seconds)
+        except ValueError as exc:
+            issues.append(f"cpu:{exc}")
     # The single-threaded fixture records a latency for every completed invoice.
     if requests and histogram_total and requests != histogram_total:
         issues.append("latency:request_count_mismatch")
@@ -306,6 +428,13 @@ def collect(
         collected_at=datetime.fromtimestamp(collected, UTC),
         coverage=inputs,
         measurements=results,
-        usage=UsageSamples(cpu_millicores=cpu, memory_bytes=memory) if not issues else None,
+        usage=UsageSamples(
+            cpu_millicores=cpu,
+            memory_bytes=memory,
+            cpu_scrape_offsets_ms=cpu_offsets,
+            cpu_evidence=source,
+        )
+        if not issues
+        else None,
         issues=issues,
     )

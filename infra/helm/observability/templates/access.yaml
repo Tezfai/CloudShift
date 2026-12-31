@@ -39,12 +39,17 @@ kind: ServiceAccount
 metadata:
   name: kube-state-metrics
   namespace: finops-observe
+{{- $namespaces := list "finops-bench" }}
+{{- if .Values.trialNamespace }}
+{{- $namespaces = append $namespaces .Values.trialNamespace }}
+{{- end }}
+{{- range $namespaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: observe-pods
-  namespace: finops-bench
+  namespace: {{ . }}
 rules:
   - apiGroups: [""]
     resources: ["pods"]
@@ -54,7 +59,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: observe-pods
-  namespace: finops-bench
+  namespace: {{ . }}
 subjects:
   - kind: ServiceAccount
     name: kube-state-metrics
@@ -63,3 +68,4 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: observe-pods
+{{- end }}

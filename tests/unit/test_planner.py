@@ -14,10 +14,13 @@ from scripts import plan
 from scripts.plan import Review, Worker, capacity
 from tests.planning_data import example
 
+from cloudshift import study
 from cloudshift.config import Settings
+from cloudshift.cpu import CpuEvidence
 from cloudshift.evidence import UsageSamples
 from cloudshift.inventory import Autoscaler, ResourceTarget
 from cloudshift.main import create_app
+from cloudshift.opencost import AllocationIssue, IncompleteAllocation
 from cloudshift.planner import MAX_AGE, analyze, request_diff
 from cloudshift.pricing import LOCAL_RATES
 from cloudshift.services import QueryError
@@ -152,6 +155,35 @@ def autoscaler() -> Autoscaler:
         metric_types=["Resource"],
         resource_targets=[target],
     )
+
+
+def test_batch_evidence_cannot_be_reclassified_to_size_a_smaller_candidate() -> None:
+    scan, item, data = example(source_cpu=True)
+    data.traffic.profile = study.PROFILE
+    for decision in (
+        analyze(item, data, "stable", scan.collected_at),
+        analyze(item, data, "batch", scan.collected_at),
+        analyze(item, data, "latency-critical", scan.collected_at),
+    ):
+        assert decision.candidate is None and decision.reasons == ["traffic_profile_mismatch"]
+    assert analyze(item, data, "unknown", scan.collected_at).reasons == ["unknown_profile"]
+    assert analyze(item, data, "bursty", scan.collected_at).candidate is not None
+
+
+def test_hpa_mean_uses_elapsed_cpu_time_instead_of_the_number_of_refreshes() -> None:
+    # 300m for 5 seconds, 50m for 15 seconds. The time-weighted mean is 112.5m.
+    source = ((3000, 1.0), (8000, 2.5), (23000, 3.25))
+    usage = UsageSamples(
+        cpu_millicores=[300.0, 50.0],
+        memory_bytes=[100 * MIB],
+        cpu_evidence=CpuEvidence(source=source, process=source, scrapes=source),
+    )
+    current = Requests(cpu_millicores=500, memory_bytes=256 * MIB)
+    proposed = Requests(cpu_millicores=250, memory_bytes=128 * MIB)
+    (check,) = project_scaling(autoscaler(), "invoice", 1, usage, current, proposed)
+    assert check.current_utilization_pct == Decimal("22.50")
+    assert check.proposed_utilization_pct == Decimal("45")
+    assert check.projected_replicas == 1 and check.projected_peak_replicas == 2
 
 
 def test_hpa_sensitivity_rejects_hidden_scale_out_and_unknown_metrics() -> None:
@@ -378,7 +410,7 @@ def test_requires_a_single_stable_fully_specified_workload(case: str, reason: st
     assert not result.candidate and reason in result.reasons
 
 
-@pytest.mark.parametrize("case", ["valid", "unpriced", "scope_changed"])
+@pytest.mark.parametrize("case", ["valid", "unpriced", "pricing", "scope_changed"])
 def test_collection_uses_one_cost_response_and_does_not_mix_clusters(case: str) -> None:
     scan, item, data = example()
     name = scan.cluster.name
@@ -404,21 +436,36 @@ def test_collection_uses_one_cost_response_and_does_not_mix_clusters(case: str) 
         clock.time.return_value = data.observation.window_start.timestamp() - 30
         if case == "unpriced":
             price_window.side_effect = QueryError("service unavailable")
+        if case == "pricing":
+            price_window.side_effect = IncompleteAllocation(
+                "private-marker", AllocationIssue.PRICING
+            )
         if case == "scope_changed":
             with pytest.raises(RuntimeError, match="scope changed"):
                 plan.collect(name, client, endpoints)
             return
         stored, observed = plan.collect(name, client, endpoints)
     assert read_inventory.call_args_list == [call(name), call(name, bootstrap=False)]
-    drive.assert_called_once_with(name, extended=True)
+    drive.assert_called_once_with(name, extended=True, batch_start=None)
     observe.assert_called_once_with(
-        client, data.observation.workload, data.observation.window_end.timestamp(), seconds=120
+        client,
+        data.observation.workload,
+        data.observation.window_end.timestamp(),
+        seconds=120,
+        source_cpu=True,
     )
     price_window.assert_called_once()
     assert stored == scan
     decision = analyze(item, observed, "stable", scan.collected_at)
     if case == "unpriced":
         assert observed.cost is None and decision.reasons == ["unverified_cost"]
+    elif case == "pricing":
+        assert observed.cost is None and observed.cost_issue == AllocationIssue.PRICING
+        assert decision.reasons == ["unverified_cost", "allocation_pricing"]
+        assert "private-marker" not in observed.model_dump_json()
+        assert decision.candidate is None
+        inconsistent = observed.model_copy(update={"cost": data.cost})
+        assert analyze(item, inconsistent, "stable", scan.collected_at).candidate is None
     else:
         assert observed.cost == data.cost and decision.status == "proposed"
 

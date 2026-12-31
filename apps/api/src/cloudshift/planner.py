@@ -2,21 +2,20 @@
 
 from datetime import datetime, timedelta
 from decimal import Decimal
-from math import isclose
-from statistics import fmean
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field, ValidationInfo, field_validator
+from pydantic import Field, StrictBool, ValidationInfo, field_validator
 
+from cloudshift.cpu import MAX_SOURCE_GAP
 from cloudshift.evidence import (
     INTERVAL,
     LATENCY_BOUNDS,
     MAX_GAP,
-    MIN_GAP,
     Coverage,
     Observation,
     Traffic,
+    consistent_usage,
     queries,
     selectors,
 )
@@ -25,6 +24,7 @@ from cloudshift.inventory_store import StoredWorkload
 from cloudshift.opencost import (
     RESOLUTION,
     SECONDS,
+    AllocationIssue,
     CostSnapshot,
     allocation_query,
     costs_reconcile,
@@ -50,9 +50,9 @@ SAMPLES = SECONDS // INTERVAL
 
 
 class Host(Record):
-    cpu_fraction: float = Field(ge=0, le=1)
-    memory_fraction: float = Field(ge=0, le=1)
-    healthy: bool
+    cpu_fraction: float = Field(strict=True, ge=0, le=1)
+    memory_fraction: float = Field(strict=True, ge=0, le=1)
+    healthy: StrictBool
 
 
 class PlanningEvidence(Record):
@@ -60,9 +60,10 @@ class PlanningEvidence(Record):
     workload_id: UUID
     cluster: Cluster
     source_manifest_digest: Digest
-    workload_changed: bool
+    workload_changed: StrictBool
     observation: Observation
     cost: CostSnapshot | None
+    cost_issue: AllocationIssue | None = Field(default=None, exclude_if=lambda value: value is None)
     traffic: Traffic
     host: Host
 
@@ -120,19 +121,26 @@ class Decision(Record):
         return stats.model_copy(update={"cpu_binding": cpu, "memory_binding": memory})
 
 
-def _complete(check: Coverage, end: datetime, series: int = 1) -> bool:
+def _complete(check: Coverage, end: datetime, series: int = 1, *, source: bool = False) -> bool:
     return (
         not check.issues
         and check.series_count == series
-        and check.sample_count == SAMPLES
+        and (
+            SECONDS // 20 <= check.sample_count <= SAMPLES + 1
+            if source
+            else check.sample_count == SAMPLES
+        )
         and check.missing_sample_ratio == 0
         and check.last_sample_at is not None
-        and 0 <= (end - check.last_sample_at).total_seconds() <= MAX_GAP
+        and 0
+        <= (end - check.last_sample_at).total_seconds()
+        <= (MAX_SOURCE_GAP if source else MAX_GAP)
     )
 
 
 def _telemetry(obs: Observation, item: StoredWorkload) -> list[str]:
-    raw = selectors(obs.workload)
+    source_cpu = "cpu_source" in obs.coverage
+    raw = selectors(obs.workload, source_cpu=source_cpu)
     expected = queries(raw, SECONDS)
     usage = obs.usage
     if (
@@ -142,11 +150,17 @@ def _telemetry(obs: Observation, item: StoredWorkload) -> list[str]:
         or obs.measurements.keys() != expected.keys()
         or any(
             check.query != f"{raw[key]}[{SECONDS}s]"
-            or not _complete(check, obs.window_end, len(LATENCY_BOUNDS) if key == "latency" else 1)
+            or not _complete(
+                check,
+                obs.window_end,
+                len(LATENCY_BOUNDS) if key == "latency" else 1,
+                source=key == "cpu_source",
+            )
             for key, check in obs.coverage.items()
         )
         or usage is None
-        or len(usage.cpu_millicores) != SAMPLES - 1
+        or len(usage.cpu_millicores)
+        != (obs.coverage["cpu_source"].sample_count if source_cpu else SAMPLES) - 1
         or len(usage.memory_bytes) != SAMPLES
         or min(usage.cpu_millicores) < 0
         or not 0 < max(usage.cpu_millicores) < 2**63
@@ -164,18 +178,7 @@ def _telemetry(obs: Observation, item: StoredWorkload) -> list[str]:
             return ["invalid_measurement"]
         values[key] = reading.value
     problems = []
-    # avg_over_time gives each scrape equal weight. On replay we have CPU
-    # interval rates but not individual timestamps. Bound the counter delta
-    # by the allowed scrape gaps, and its duration by the two edge gaps.
-    cpu_mean = values["cpu_usage"] * 1000
-    total = sum(usage.cpu_millicores)
-    low = total * MIN_GAP / SECONDS
-    high = min(max(usage.cpu_millicores), total * MAX_GAP / (SECONDS - 2 * MAX_GAP))
-    if (
-        not isclose(values["memory_working_set"], fmean(usage.memory_bytes))
-        or cpu_mean < low * (1 - 1e-7)
-        or cpu_mean > high * (1 + 1e-7)
-    ):
+    if not consistent_usage(obs, SECONDS, values):
         problems.append("inconsistent_usage")
     if (
         values["restarts"]
@@ -203,7 +206,7 @@ def _telemetry(obs: Observation, item: StoredWorkload) -> list[str]:
 
 def _cost_valid(evidence: PlanningEvidence, item: StoredWorkload, now: datetime) -> bool:
     obs, cost = evidence.observation, evidence.cost
-    if cost is None:
+    if cost is None or evidence.cost_issue is not None or not cost.pod_uid.int:
         return False
     request = item.details.containers[0].requests
     end = obs.window_end
@@ -257,6 +260,7 @@ def _issues(item: StoredWorkload, evidence: PlanningEvidence, now: datetime) -> 
         issues.append("stale_or_misaligned_window")
     if (
         traffic.completed != 1120
+        or (traffic.profile is not None and "cpu_source" not in obs.coverage)
         or not 139 <= traffic.elapsed <= 145
         or traffic.end - traffic.elapsed > obs.window_start.timestamp()
         or not obs.window_end.timestamp() <= traffic.end <= obs.collected_at.timestamp()
@@ -267,6 +271,8 @@ def _issues(item: StoredWorkload, evidence: PlanningEvidence, now: datetime) -> 
     issues.extend(_telemetry(obs, item))
     if not _cost_valid(evidence, item, now):
         issues.append("unverified_cost")
+        if evidence.cost_issue is not None and evidence.cost_issue != AllocationIssue.UNKNOWN:
+            issues.append(evidence.cost_issue.value)
     return issues
 
 
@@ -325,6 +331,10 @@ def analyze(
     if not evidence:
         reasons.append("missing_evidence")
     else:
+        # The fixed fan-in workload carries its own sizing policy. This applies
+        # equally to the HTTP analysis endpoint and to the controlled runner.
+        if evidence.traffic.profile is not None and policy and profile != "bursty":
+            reasons.append("traffic_profile_mismatch")
         reasons.extend(_issues(item, evidence, now))
     candidate, derivation = None, None
     checks: list[ScalingCheck] = []

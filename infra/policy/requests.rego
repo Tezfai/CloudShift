@@ -20,7 +20,7 @@ allow if {
 	pod.automountServiceAccountToken == false
 	container := pod.containers[0]
 	container.name == "invoice"
-	container.image == "cloudshift.local/invoice:v2"
+	container.image == "cloudshift.local/invoice:v3"
 	container.securityContext.allowPrivilegeEscalation == false
 	object.keys(container.resources.requests) == {"cpu", "memory"}
 	old := input.current

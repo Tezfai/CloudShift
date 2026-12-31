@@ -21,6 +21,20 @@ from cloudshift.main import create_app
 from cloudshift.services import QueryError
 
 
+def test_inventory_rejects_conflicting_list_properties_before_projection() -> None:
+    body = (
+        b'{"apiVersion":"apps/v1","kind":"DeploymentList",'
+        b'"metadata":{"continue":"more","continue":""},"items":[]}'
+    )
+    with (
+        httpx2.Client() as client,
+        patch("cloudshift.kubernetes.read", return_value=body) as read,
+        pytest.raises(QueryError, match="Invalid Kubernetes"),
+    ):
+        capture(client, Cluster(id=uuid4(), name="fixture"))
+    read.assert_called_once()
+
+
 def test_namespace_ca_retries_only_read_on_transient_failure_or_missing_data() -> None:
     certificate = "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----"
     with (
@@ -76,6 +90,15 @@ def test_namespace_ca_failure_never_requests_a_token(ca: str) -> None:
 )
 def test_kubernetes_quantities(raw: str, cpu: bool, expected: int) -> None:
     assert quantity(raw, cpu=cpu) == expected
+
+
+def test_quantity_never_rounds_away_a_fraction_before_validation() -> None:
+    raw = "1." + "0" * 27 + "1"
+    assert quantity(raw, cpu=False) == 2
+    with pytest.raises(ValueError, match="CPU precision"):
+        quantity(raw, cpu=True)
+    with pytest.raises(ValueError, match="out of range"):
+        quantity("9223372036854775807.00000000001", cpu=False)
 
 
 @pytest.mark.parametrize("raw", ["0.1m", "-1", "NaN", "1e100000", "1MB", "250MiB", ""])

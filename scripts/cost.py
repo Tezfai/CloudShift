@@ -17,7 +17,13 @@ from scripts.cluster import kubectl, run
 
 from cloudshift.config import Settings
 from cloudshift.main import create_app
-from cloudshift.opencost import RESOLUTION, SECONDS, CostSnapshot, IncompleteAllocation
+from cloudshift.opencost import (
+    RESOLUTION,
+    SECONDS,
+    AllocationIssue,
+    CostSnapshot,
+    IncompleteAllocation,
+)
 from cloudshift.pricing import LOCAL_RATES
 from cloudshift.prometheus import query
 
@@ -45,9 +51,9 @@ def fetch_chart() -> Path:
     return path
 
 
-def install(name: str, temp: Path) -> None:
+def install(name: str, temp: Path, *, trial_namespace: str = "") -> None:
     chart = fetch_chart()
-    observe.install(name, temp, cost=True)
+    observe.install(name, temp, cost=True, trial_namespace=trial_namespace)
     prices = {
         "description": LOCAL_RATES.version,
         "CPU": LOCAL_RATES.per_core_hour,
@@ -108,7 +114,11 @@ def api_snapshot(settings: Settings) -> CostSnapshot:
     with TestClient(create_app(settings)) as client:
         response = client.get("/v1/costs/invoice")
     if response.status_code == 503:
-        raise IncompleteAllocation(response.json()["detail"])
+        try:
+            issue = AllocationIssue(response.json().get("detail"))
+        except (ValueError, TypeError, AttributeError):
+            issue = AllocationIssue.UNKNOWN
+        raise IncompleteAllocation(issue.value, issue)
     response.raise_for_status()
     return CostSnapshot.model_validate_json(response.content)
 

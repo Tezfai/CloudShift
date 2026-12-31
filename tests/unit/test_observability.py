@@ -165,6 +165,11 @@ def test_retry_transport_and_server_errors_only() -> None:
     "body",
     [
         b"bad json",
+        b'{"status":"success","warnings":["partial"],"warnings":[],"data":{"resultType":"vector","result":[]}}',
+        b'{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[100,true]}]}}',
+        b'{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[true,"1"]}]}}',
+        b'{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"values":[[100,"1"]]}]}}',
+        b'{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[100,"1"],"values":[]}]}}',
         b'{"status":"success","data":{"resultType":"matrix","result":[]}}',
         b'{"status":"success","warnings":["partial"],"data":{"resultType":"vector","result":[]}}',
     ],

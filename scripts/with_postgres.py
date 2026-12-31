@@ -51,15 +51,25 @@ def main(args: list[str]) -> int:
             raise RuntimeError("Expected one loopback-only PostgreSQL endpoint")
         url = f"postgresql://cloudshift_api:{api_password}@{host}:{port}/cloudshift"
         child = {**base, "DATABASE_URL": url}
-        if args[:2] == ["scripts.safety", "serve"]:
+        controlled = args in (
+            ["scripts.experiment", "run"],
+            ["scripts.experiment", "run", "--window"],
+            ["scripts.experiment", "run", "--bridge"],
+            ["scripts.experiment", "run", "--bridge", "--window"],
+            ["scripts.experiment", "run", "--window", "--bridge"],
+        )
+        if args[:2] == ["scripts.safety", "serve"] or controlled:
             for key in ("APPROVAL_TOKEN", "APPROVAL_REVIEWER"):
                 if key in os.environ:
                     child[key] = os.environ[key]
-        if args[0] in ("scripts.safety", "pytest"):
+        if args[0] in ("scripts.safety", "pytest") or controlled:
             child["APPROVAL_DATABASE_URL"] = (
                 f"postgresql://cloudshift_reviewer:{reviewer_password}@{host}:{port}/cloudshift"
             )
-        if args[0] in ("scripts.inventory", "scripts.plan", "scripts.safety", "pytest"):
+        if (
+            args[0] in ("scripts.inventory", "scripts.plan", "scripts.safety", "pytest")
+            or controlled
+        ):
             child["INVENTORY_DATABASE_URL"] = (
                 f"postgresql://cloudshift_inventory:{inventory_password}@{host}:{port}/cloudshift"
             )

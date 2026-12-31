@@ -3,17 +3,23 @@
 import json
 import logging
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from time import perf_counter
+from time import perf_counter, process_time
 
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
     CollectorRegistry,
     Counter,
+    Gauge,
     Histogram,
     generate_latest,
 )
 
 REGISTRY = CollectorRegistry()
+Gauge(
+    "invoice_process_cpu_seconds",
+    "Cumulative CPU time inside the invoice process",
+    registry=REGISTRY,
+).set_function(process_time)
 REQUESTS = Counter("http_requests_total", "Completed invoice requests", registry=REGISTRY)
 ERRORS = Counter("http_request_errors_total", "Invoice handler failures", registry=REGISTRY)
 DURATION = Histogram(
@@ -57,10 +63,10 @@ def calculate_invoice(lines: int = 4096) -> dict[str, int]:
     }
 
 
-def invoice_response() -> tuple[int, bytes]:
+def invoice_response(lines: int = 4096) -> tuple[int, bytes]:
     start = perf_counter()
     try:
-        return 200, json.dumps(calculate_invoice()).encode()
+        return 200, json.dumps(calculate_invoice(lines)).encode()
     except Exception as exc:
         ERRORS.inc()
         logging.error("Invoice request failed (%s)", type(exc).__name__)
@@ -83,6 +89,9 @@ class Handler(BaseHTTPRequestHandler):
             content_type = CONTENT_TYPE_LATEST
         elif self.path == "/invoice":
             status, body = invoice_response()
+        elif self.path == "/invoice/batch":
+            # Fixed input bound. Concurrent clients contend for this one handler.
+            status, body = invoice_response(32768)
         else:
             self.send_error(404)
             return

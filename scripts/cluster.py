@@ -16,7 +16,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / ".local" / "kind"
 OWNER = STATE / "active"
-IMAGE = "cloudshift.local/invoice:v2"
+IMAGE = "cloudshift.local/invoice:v3"
 NAMESPACE = "finops-bench"
 EXPECTED = {
     "lines": 4096,
@@ -103,11 +103,11 @@ def kubectl_command(name: str, *args: str) -> list[str]:
     ]
 
 
-def kubectl(name: str, *args: str, stdin: str | None = None) -> str:
-    return run(*kubectl_command(name, *args), timeout=160, stdin=stdin)
+def kubectl(name: str, *args: str, stdin: str | None = None, timeout: int = 160) -> str:
+    return run(*kubectl_command(name, *args), timeout=timeout, stdin=stdin)
 
 
-def create(name: str) -> None:
+def create(name: str, *, experiment: bool = False) -> None:
     run(
         "docker",
         "build",
@@ -125,7 +125,7 @@ def create(name: str) -> None:
         "--name",
         name,
         "--config",
-        "infra/kind/cluster.yaml",
+        "infra/kind/experiments.yaml" if experiment else "infra/kind/cluster.yaml",
         "--wait",
         "120s",
         timeout=480,
@@ -245,13 +245,28 @@ def active_cluster() -> str:
     return name
 
 
-def execute(action: str) -> str:
+def release(name: str) -> None:
+    """Leave a recovery marker if teardown fails. Never clear another owner's marker."""
+    remove(name)
+    if OWNER.is_file() and OWNER.read_text(encoding="utf-8").strip() == name:
+        OWNER.unlink()
+
+
+def publish(name: str, action: str, host: dict[str, str | int], report: dict[str, Any]) -> None:
+    report.update(host=host, checked_at=datetime.now(UTC).isoformat(), removed=action == "smoke")
+    output = json.dumps(report, indent=2)
+    (STATE / f"{name}-{action}.json").write_text(output + "\n", encoding="utf-8")
+    print(output, flush=True)
+
+
+def execute(action: str, *, experiment: bool = False) -> str:
+    if experiment and action != "up":
+        raise ValueError("Only a new disposable experiment can map the invoice port")
     host = preflight()
     STATE.mkdir(parents=True, exist_ok=True)
     if action == "down":
         name = active_cluster()
-        remove(name)
-        OWNER.unlink()
+        release(name)
         return name
     if action == "check":
         name = active_cluster()
@@ -263,22 +278,21 @@ def execute(action: str) -> str:
         name = f"cloudshift-{secrets.token_hex(6)}"
         if name in run("kind", "get", "clusters").splitlines():
             raise SystemExit("Refusing to reuse an existing cluster.")
-        keep = False
         try:
-            create(name)
+            create(name, experiment=experiment)
             deploy(name)
             report = check(name)
             if action == "up":
                 with OWNER.open("x", encoding="utf-8") as marker:
                     marker.write(name)
-                keep = True
-        finally:
-            if not keep:
-                remove(name)
-    report.update(host=host, checked_at=datetime.now(UTC).isoformat(), removed=action == "smoke")
-    output = json.dumps(report, indent=2)
-    (STATE / f"{name}-{action}.json").write_text(output + "\n", encoding="utf-8")
-    print(output)
+                # The caller does not yet have a name with which to tear down.
+                publish(name, action, host, report)
+                return name
+        except BaseException:
+            release(name)
+            raise
+        remove(name)
+    publish(name, action, host, report)
     return name
 
 

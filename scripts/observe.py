@@ -10,27 +10,29 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from threading import Thread
 
 import httpx2
 from pydantic import HttpUrl
 from scripts import cluster
 from scripts.cluster import kubectl, kubectl_command, run
 
-from cloudshift.evidence import Identity, Traffic, collect
+from cloudshift.evidence import Identity, Traffic, check_namespace, collect
 from cloudshift.prometheus import PrometheusSettings, query
 
 NAMESPACE = "finops-observe"
 
 
-def identity(name: str) -> Identity:
+def identity(name: str, namespace: str = cluster.NAMESPACE) -> Identity:
+    check_namespace(namespace)
     deployment = json.loads(
-        kubectl(name, "-n", cluster.NAMESPACE, "get", "deployment/invoice", "-o", "json")
+        kubectl(name, "-n", namespace, "get", "deployment/invoice", "-o", "json")
     )
     pods = json.loads(
         kubectl(
             name,
             "-n",
-            cluster.NAMESPACE,
+            namespace,
             "get",
             "pods",
             "-l",
@@ -55,13 +57,15 @@ def identity(name: str) -> Identity:
     )
 
 
-def drive(name: str, *, extended: bool = False) -> Traffic:
+def drive(name: str, *, extended: bool = False, batch_start: int | None = None) -> Traffic:
     path = "infra/workloads/traffic.yaml"
     if extended:
         manifest = json.loads(kubectl(name, "create", "--dry-run=client", "-f", path, "-o", "json"))
         manifest["spec"]["activeDeadlineSeconds"] = 175
         traffic = manifest["spec"]["template"]["spec"]["containers"][0]
         traffic["env"] = [{"name": "INVOICE_REQUESTS", "value": "1120"}]
+        if batch_start is not None:
+            traffic["command"] = ["python", "-IBu", "/app/batch_traffic.py", str(batch_start)]
         job = kubectl(name, "create", "-f", "-", "-o", "name", stdin=json.dumps(manifest))
     else:
         job = kubectl(name, "create", "-f", path, "-o", "name")
@@ -72,7 +76,8 @@ def drive(name: str, *, extended: bool = False) -> Traffic:
         "wait",
         "--for=condition=complete",
         job,
-        "--timeout=155s" if extended else "--timeout=110s",
+        "--timeout=175s" if extended else "--timeout=110s",
+        timeout=185 if extended else 160,
     )
     return Traffic.model_validate_json(kubectl(name, "-n", cluster.NAMESPACE, "logs", job))
 
@@ -114,7 +119,9 @@ def observe(name: str, client: httpx2.Client) -> None:
         print(f"{key:24} {measurement.value!s:24} {measurement.unit}")
 
 
-def install(name: str, temp: Path, *, cost: bool = False) -> None:
+def install(name: str, temp: Path, *, cost: bool = False, trial_namespace: str = "") -> None:
+    if trial_namespace:
+        check_namespace(trial_namespace)
     worker = f"{name}-worker"
     address = ipaddress.IPv4Address(
         kubectl(
@@ -139,6 +146,8 @@ def install(name: str, temp: Path, *, cost: bool = False) -> None:
         "infra/helm/observability",
         "--set",
         f"openCost={str(cost).lower()}",
+        "--set-string",
+        f"trialNamespace={trial_namespace}",
         "--set-string",
         f"worker={worker}",
         "--set-string",
@@ -170,32 +179,44 @@ def forward(name: str, service: str = "prometheus", port: int = 9090) -> Iterato
     ) as process:
         try:
             assert process.stdout is not None
-            match = re.match(
-                rf"Forwarding from 127\.0\.0\.1:(\d+) -> {port}", process.stdout.readline()
+            match = re.fullmatch(
+                rf"Forwarding from 127\.0\.0\.1:(\d+) -> {port}",
+                process.stdout.readline().strip(),
             )
             if not match:
                 raise RuntimeError(f"{service} loopback port forwarding failed")
+            # kubectl writes one diagnostic per connection. Keep draining its
+            # pipe throughout the test or HTTP traffic stalls as the pipe fills.
+            output = process.stdout
+
+            def drain() -> None:
+                for _ in output:
+                    pass
+
+            reader = Thread(target=drain, daemon=True)
+            reader.start()
             yield f"http://127.0.0.1:{match[1]}"
         finally:
             process.terminate()
+            process.wait(timeout=10)
 
 
 @contextmanager
-def managed_cluster(disposable: bool) -> Iterator[str]:
+def managed_cluster(disposable: bool, *, experiment: bool = False) -> Iterator[str]:
     """A smoke run may tear down only the cluster it successfully created."""
     if not disposable:
+        if experiment:
+            raise ValueError("Experiments require a new disposable cluster")
         cluster.preflight()
         name = cluster.active_cluster()
         run("kind", "export", "kubeconfig", "--name", name)
         yield name
         return
-    name = cluster.execute("up")
+    name = cluster.execute("up", experiment=experiment)
     try:
         yield name
     finally:
-        cluster.remove(name)
-        if cluster.OWNER.exists() and cluster.active_cluster() == name:
-            cluster.OWNER.unlink()
+        cluster.release(name)
 
 
 def main() -> None:

@@ -236,13 +236,22 @@ def project_scaling(
         else:
             samples = usage.memory_bytes
             old, new = current.memory_bytes, proposed.memory_bytes
-        total = sum((Decimal(str(v)) for v in samples), Decimal(0))
-        mean = total / len(samples)
+        if metric.resource == "cpu" and usage.cpu_evidence is not None:
+            # Source refreshes need not be equally spaced. Use the counter
+            # change over the actual span in ms, retaining the peak separately.
+            points = usage.cpu_evidence.source
+            (begin, first), (end, last) = points[0], points[-1]
+            total = (Decimal(str(last)) - Decimal(str(first))) * 1_000_000
+            span = end - begin
+        else:
+            total = sum((Decimal(str(v)) for v in samples), Decimal(0))
+            span = len(samples)
+        mean = total / span
         utilization = mean * 100 / new
         peak = Decimal(str(max(samples)))
         # Delay division until the final step so a repeating mean at an exact
         # utilization threshold cannot spuriously add a replica.
-        desired = ceil(replicas * total * 100 / (target * new * len(samples)))
+        desired = ceil(replicas * total * 100 / (target * new * span))
         peak_desired = ceil(replicas * peak * 100 / (target * new))
         results.append(
             ScalingCheck(
