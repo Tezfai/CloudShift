@@ -8,7 +8,7 @@ from statistics import median
 from pydantic import TypeAdapter
 from scripts import plan
 
-from cloudshift.approval import Receipt, Recommendation
+from cloudshift.approval import Receipt, Recommendation, ReviewHistory
 from cloudshift.experiments import Setup, Trial, Verdict
 from cloudshift.safety import ReviewBasis, Snapshot, Ticket
 from cloudshift.workstation import MEMORY_LIMIT, READY_MEMORY_LIMIT, Reading
@@ -113,6 +113,26 @@ def check_review(directory: Path, setup: Setup, rows: list[Trial]) -> VerifiedRe
         or rows[0].load.started < receipt.decided_at
     ):
         raise ValueError("Inconsistent review history")
+    # Legacy schedules predate the independent database timeline.
+    path = directory / "review.workflow.json"
+    if setup.protocol.v6 or path.exists():
+        history = ReviewHistory.model_validate_json(path.read_bytes())
+        if (
+            history.status != "consumed"
+            or history.cancelled_at is not None
+            or history.expired
+            or history.review_id != ticket.review_id
+            or history.candidate_id != ticket.candidate_id
+            or history.reviewer != receipt.reviewer
+            or history.decision != receipt
+            or history.issued_at != ticket.issued_at
+            or history.expires_at != ticket.expires_at
+            or not ticket.issued_at <= history.opened_at <= receipt.decided_at
+            or history.consumed_at is None
+            or not receipt.decided_at <= history.consumed_at < ticket.expires_at
+            or rows[0].load.started < history.consumed_at
+        ):
+            raise ValueError("Inconsistent review checkpoint")
 
     report = plan.Review.model_validate_json(plan.report_path(ticket.scan_id).read_bytes())
     report.verify(ticket.scan_id)

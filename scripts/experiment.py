@@ -395,11 +395,14 @@ def authorize_operator(
         if not window:
             print("To authorize the displayed schedule, enter the full line below.")
             print(f"approve-experiment {ticket.review_id}")
-            answer = input("Enter your decision, or type reject to decline. ")
+            answer = input("Enter your decision, reject to decline, or cancel to withdraw. ")
         submitted = datetime.now(UTC)
         if not ticket.issued_at <= submitted < ticket.expires_at:
             raise Blocked("review_expired")
         body = Confirmation(review_id=ticket.review_id)
+        if answer == "cancel":
+            session.cancel(body)
+            raise Blocked("review_cancelled")
         if answer == "reject":
             session.decide(body, "reject")
             raise Blocked("review_rejected")
@@ -460,15 +463,18 @@ def controlled(
         save(directory / "pending.review.json", session.inspect())
         print(f"Experiment {setup.run_id}")
         try:
-            authorize_operator(session, p, window=window, directory=directory)
+            try:
+                authorize_operator(session, p, window=window, directory=directory)
+            finally:
+                save(directory / "decision.review.json", session.inspect())
+            receipt = session.inspect().decision
+            if not receipt:
+                raise Blocked("missing_decision")
+            ledger = Ledger(settings.approval_database_url, setup)
+            ledger.begin(session, receipt.id)
+            save(directory / "claimed.review.json", session.inspect())
         finally:
-            save(directory / "decision.review.json", session.inspect())
-        receipt = session.inspect().decision
-        if not receipt:
-            raise Blocked("missing_decision")
-        ledger = Ledger(settings.approval_database_url, setup)
-        ledger.begin(session, receipt.id)
-        save(directory / "claimed.review.json", session.inspect())
+            save(directory / "review.workflow.json", session.history())
     rows = []
     try:
         trial.install(name, scope, report.decision.candidate.proposed)

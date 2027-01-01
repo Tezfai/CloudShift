@@ -4,6 +4,7 @@ from datetime import timedelta
 from uuid import uuid4
 
 import pytest
+from tests.integration.test_approval_postgres import make_session
 from tests.integration.test_approval_postgres import session as session
 from tests.trial_data import protocol_v6, setup_for, trials
 
@@ -30,17 +31,14 @@ def test_no_preview_only_or_unapproved_trial(session: ReviewSession) -> None:
     ("windows", "pairs"),
     [(False, 12), (True, 5)],
 )
-@pytest.mark.parametrize("session", ["batch"], indirect=True)
 @pytest.mark.parametrize("superseded", [False, True])
 def test_single_use_controlled_schedule(
-    session: ReviewSession,
     superseded: bool,
     windows: bool,
     pairs: int,
 ) -> None:
     protocol = protocol_v6(windows=windows, pairs=pairs)
-    session.gate.experiment_digest = protocol.fingerprint
-    run = ReviewSession(session.settings, session.gate)
+    run = make_session(experiment_digest=protocol.fingerprint)
     setup = setup_for(run.ticket).model_copy(update={"protocol": protocol})
     _, rows = trials(setup)
     ledger = Ledger(run.settings.approval_database_url, setup)
@@ -83,14 +81,10 @@ def test_single_use_controlled_schedule(
         ledger.claim(len(rows))
 
 
-@pytest.mark.parametrize("session", ["batch"], indirect=True)
 @pytest.mark.parametrize("case", ["scheduling", "missing_samples", "reused_deployment"])
-def test_no_next_claim_after_recording_a_failed_measurement(
-    session: ReviewSession, case: str
-) -> None:
+def test_no_next_claim_after_recording_a_failed_measurement(case: str) -> None:
     protocol = protocol_v6()
-    session.gate.experiment_digest = protocol.fingerprint
-    run = ReviewSession(session.settings, session.gate)
+    run = make_session(experiment_digest=protocol.fingerprint)
     setup = setup_for(run.ticket).model_copy(update={"protocol": protocol})
     _, rows = trials(setup)
     ledger = Ledger(run.settings.approval_database_url, setup)

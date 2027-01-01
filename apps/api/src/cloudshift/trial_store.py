@@ -52,9 +52,9 @@ class Ledger:
             or s.namespace != t.sandbox.namespace
         ):
             raise Blocked("wrong_experiment")
-        session.consume(receipt_id)
-        # A failure after consumption burns the grant. A retry needs a new review.
-        with self._connect() as db:
+        # No grant is stranded if schedule registration rolls back. A committed
+        # claim is still single-use, even if the caller lost the acknowledgement.
+        with session.claim(receipt_id) as db:
             started = db.execute(
                 """
                 INSERT INTO safety.experiments(run_id,approval_id,protocol_digest,setup)

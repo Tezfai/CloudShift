@@ -92,11 +92,11 @@ Use Docker Compose, the verified [policy tools](#check-a-proposal-before-approva
 uv run --locked python scripts/with_postgres.py scripts.experiment run
 ```
 
-Read the target, evidence, request diff, schedule and time limit. A review lasts at most three minutes, including the final live checks. Enter the private token at the hidden prompt, then type `reject` or the displayed `approve-experiment` line with its exact review ID. On a desktop with Tk, add `--window` for masked token entry and a **Copy review line** button. Paste the review line into the confirmation field and approve the displayed count only if you agree. Closing the form or letting the review expire cancels preparation.
+Read the target, evidence, request diff, schedule and time limit. A review lasts at most three minutes, including the final live checks. Enter the private token at the hidden prompt, then type `reject` to decline, `cancel` to withdraw the review or the displayed `approve-experiment` line with its exact review ID. On a desktop with Tk, add `--window` for masked token entry and a **Copy review line** button. Paste the review line into the confirmation field and approve the displayed count only if you agree. Use **Cancel review** to record a withdrawal. Closing the form or letting the review expire stops preparation without issuing an approval.
 
 One approval covers only that schedule of 5–12 pairs (10–24 trials). Budget about 20 minutes per pair. Each pair tests both settings on fresh Deployments, with order reversed on alternate pairs. Trial starts are limited to 24 minutes per approved pair from consumption of the grant. The maximum is 288 minutes. A failed gate stops the run. Ctrl+C requests teardown. After a hard interruption, inspect the recorded [cluster name](#inspect-a-running-cluster) before cleanup. A new schedule needs fresh approval.
 
-Keep both experiment directories and the matching plan and host records under `.local/plans/`. Offline replay checks the calibration, planning evidence, review, receipt, consumption record, trial identities and verdict. This checks local consistency. It cannot authenticate files from an untrusted source or authorize a deployment.
+Keep both experiment directories and the matching plan and host records under `.local/plans/`. Offline replay checks the calibration, planning evidence, review, receipt, consumption record, trial identities and verdict. Keep `review.workflow.json` with each v6 comparison. Replay checks its approval and consumption times against the original deadline and the first measurement. This checks local consistency. It cannot authenticate files from an untrusted source or authorize a deployment.
 
 The [comparison rules](BENCHMARK.md#controlled-comparison) apply only to this synthetic invoice workload. The runner exits with a nonzero status for inconclusive, rejected and invalid outcomes. Check `verdict.json` for completed measurements and `aborted.json` for interrupted schedules. A successful verdict grants no patch export or production access.
 
@@ -137,9 +137,31 @@ Open the separate [review API](http://127.0.0.1:8001/docs) and authenticate with
 | `ticket.diff`, `ticket.sandbox`, `ticket.expires_at` | Exact request changes, temporary target and deadline |
 | `status` | Only a pending review accepts a decision. A newer scan supersedes the review. |
 
-To decide, post the returned `review_id` as the only JSON field to the same path with `/approve-experiment` or `/reject` appended. Read the recommendation again to check its status and receipt.
+To decide, post the returned `review_id` as the only JSON field to the same path with `/approve-experiment` or `/reject` appended. Use `/cancel` to withdraw a pending review or an unused approval. Read `GET /api/recommendations/{candidate_id}/history` to check the original deadline, decision and any withdrawal or consumption. Cancellation never stops an already claimed schedule.
 
 Approval is limited to one isolated experiment. The review expires after at most three minutes and cannot outlive its evidence. The service rechecks the live state and policy before accepting approval. There is no execution or export route. Stop the server with Ctrl+C to remove the temporary fixtures. The ordinary workload API retains read-only access.
+
+### Recover an interrupted review
+
+The local launcher saves a checkpoint in PostgreSQL before showing the review. If the preview server crashes, the launcher can restart it once while the same database and sandbox are available. Refresh the review page and read the history before deciding. The original ID and deadline still apply. The worker checks the saved plan, live workload, policy and admission previews again.
+
+Stopping the launcher removes its disposable database and cluster. The local review and workflow files under `.local/safety/` are for inspection only. After teardown, collect fresh evidence for a new review. Controlled experiments never restart automatically.
+
+To exercise recovery against live Kubernetes admission, use the [same local tools](#check-a-proposal-before-approval) with Docker and no active CloudShift cluster.
+
+```sh
+uv run --locked python scripts/with_postgres.py scripts.safety recovery
+```
+
+This command creates a disposable kind cluster, collects one planning window from the unchanged invoice service and opens a preview with a temporary reviewer identity. The first HTTP worker exits abruptly after reading the pending review. A replacement must recover the same ID and deadline, cancel the review and reject a duplicate cancellation. The check requires one checkpoint, one cancellation, zero approval decisions and an empty sandbox. It never runs a comparison or deploys the candidate.
+
+For a faster check with real PostgreSQL and synthetic Kubernetes inputs, run
+
+```sh
+uv run --locked python scripts/with_postgres.py pytest -m integration tests/integration/test_workflow_postgres.py
+```
+
+The database tests use no cluster or external credentials.
 
 ## Review a request change
 

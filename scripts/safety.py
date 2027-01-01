@@ -1,7 +1,10 @@
 """Review an isolated invoice preview. No approval or deployment is automated."""
 
 import argparse
+import re
 import secrets
+import subprocess
+import sys
 import tempfile
 from contextlib import suppress
 from copy import deepcopy
@@ -13,12 +16,19 @@ import psycopg
 import uvicorn
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
-from scripts import cluster, cost, inventory, observe, plan, policy, sandbox
+from scripts import cluster, cost, inventory, observe, plan, policy, recovery, sandbox
 
-from cloudshift.approval import Recommendation, ReviewSession, review_app
+from cloudshift.approval import Recommendation, ReviewSession, load_ticket, review_app
 from cloudshift.config import InventorySettings, ReviewSettings
 from cloudshift.inventory_store import InventoryConflict
-from cloudshift.safety import Blocked, Snapshot, allowed_pair, policy_input, proposed_manifest
+from cloudshift.safety import (
+    Blocked,
+    Snapshot,
+    allowed_pair,
+    policy_input,
+    proposed_manifest,
+    utcnow,
+)
 from cloudshift.services import QueryError
 from cloudshift.sizing import MIB
 
@@ -73,17 +83,135 @@ def verify(session: ReviewSession) -> None:
     print("Verified OPA denial, admission, unchanged state and missing approval. No grant issued.")
 
 
+def serve(session: ReviewSession) -> None:
+    print(f"Review {session.ticket.review_id}", flush=True)
+    with suppress(KeyboardInterrupt):
+        uvicorn.run(
+            review_app(session),
+            host="127.0.0.1",
+            port=8001,
+            access_log=False,
+            proxy_headers=False,
+        )
+
+
+def supervise(session: ReviewSession, *, check_recovery: bool = False) -> None:
+    """Own the temporary fixtures while a separate preview-only reviewer is running."""
+    ticket = session.ticket
+    if ticket.experiment_digest is not None:
+        raise Blocked("preview_only")
+    env = cluster.tool_environment()
+    env.pop("KUBECONFIG", None)
+    env.update(
+        APPROVAL_REVIEWER=session.settings.approval_reviewer,
+        APPROVAL_DATABASE_URL=session.settings.approval_database_url.get_secret_value(),
+        APPROVAL_TOKEN=session.settings.approval_token.get_secret_value(),
+    )
+    command = [sys.executable, "-m", "scripts.safety", "resume", ticket.review_id]
+    original = recovery.pending(session) if check_recovery else None
+    for attempt in range(2):
+        args = list(command)
+        if original is not None:
+            args.extend(["--probe", "cancel" if attempt else "interrupt"])
+        try:
+            # Own the worker's private temporary kubeconfig even if it crashes.
+            with tempfile.TemporaryDirectory(prefix="cloudshift-worker-") as tmp:
+                env.update(TEMP=tmp, TMP=tmp, TMPDIR=tmp)
+                code = subprocess.run(args, cwd=cluster.ROOT, env=env, check=False).returncode
+        except KeyboardInterrupt:
+            if check_recovery:
+                raise
+            return
+        if original is not None:
+            if not attempt and (code != recovery.INTERRUPTED or session.history() != original):
+                raise Blocked("interruption_not_verified")
+            if attempt and code == 0:
+                recovery.verify_withdrawal(session, original)
+        if code == 0:
+            return
+        # Do not retry explicit refusals, interrupts or terminal decisions.
+        if code in (2, 130, -2, -1073741510, 3221225786) or attempt:
+            raise Blocked("review_worker_stopped")
+        if session.history().status not in ("pending", "approved"):
+            raise Blocked("review_not_resumable")
+        print("Reviewer stopped unexpectedly. Rechecking the original review once.", flush=True)
+
+
+def archive(session: ReviewSession) -> None:
+    directory = cluster.ROOT / ".local" / "safety"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{session.ticket.scan_id}.review.json"
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(session.inspect().model_dump_json(indent=2) + "\n")
+    with path.with_suffix(".workflow.json").open("x", encoding="utf-8") as stream:
+        stream.write(session.history().model_dump_json(indent=2) + "\n")
+    print(f"Empty sandbox verified. Local record: {path.relative_to(cluster.ROOT)}")
+
+
+def resume(
+    settings: ReviewSettings, review_id: str, *, probe: recovery.Stage | None = None
+) -> None:
+    """Reattach only to the original preview service. Never recreate or own its fixtures."""
+    ticket = load_ticket(settings, review_id)
+    if ticket.experiment_digest is not None:
+        raise Blocked("preview_only")
+    if not ticket.issued_at <= utcnow() < ticket.expires_at:
+        raise Blocked("review_expired")
+    name = cluster.active_cluster()
+    if name != ticket.cluster.name:
+        raise Blocked("wrong_cluster")
+    report = plan.Review.model_validate_json(plan.report_path(ticket.scan_id).read_bytes())
+    try:
+        report.verify(ticket.scan_id)
+    except RuntimeError:
+        raise Blocked("invalid_plan") from None
+    snapshot = Snapshot(
+        workload=report.workload, evidence=report.evidence, decision=report.decision
+    )
+    cluster.require_local_docker()
+    cluster.run("kind", "export", "kubeconfig", "--name", name)
+    scope = sandbox.scope_for(name, ticket.sandbox.namespace)
+    if scope != ticket.sandbox or snapshot.evidence.cluster != ticket.cluster:
+        raise Blocked("review_changed")
+    with inventory.scoped_client(name, scope.namespace, "preview") as client:
+        gate = sandbox.make_gate(
+            name, snapshot, sandbox.Preview(client, scope), sandbox.template(name, scope)
+        )
+        session = ReviewSession(settings, gate, resume=review_id)
+        print(f"Recommendation {ticket.candidate_id} in {scope.namespace}")
+        print(f"Review expires {ticket.expires_at.isoformat()}")
+        if probe is None:
+            serve(session)
+        else:
+            recovery.probe(session, probe)
+        sandbox.empty(name, scope)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["smoke", "serve"])
-    smoke = parser.parse_args().action == "smoke"
+    parser.add_argument("action", choices=["smoke", "serve", "resume", "recovery"])
+    parser.add_argument("review_id", nargs="?")
+    parser.add_argument("--probe", choices=["interrupt", "cancel"], help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.action == "resume":
+        if not args.review_id or not re.fullmatch("[0-9a-f]{64}", args.review_id):
+            parser.error("Resume requires the original review ID")
+        policy.binary()
+        with tempfile.TemporaryDirectory(prefix="cloudshift-review-") as tmp:
+            cluster.configure_tools(tmp)
+            resume(ReviewSettings(), args.review_id, probe=args.probe)
+        return
+    if args.review_id is not None or args.probe is not None:
+        parser.error("Only resume accepts worker arguments")
+    smoke = args.action == "smoke"
     policy.binary()
     settings = InventorySettings()
     reviewer = (
         ReviewSettings(
-            approval_token=SecretStr(secrets.token_urlsafe(32)), approval_reviewer="smoke"
+            approval_token=SecretStr(secrets.token_urlsafe(32)),
+            approval_reviewer="smoke" if smoke else "recovery-check",
         )
-        if smoke
+        if smoke or args.action == "recovery"
         else ReviewSettings()
     )
     if not settings.database_url:
@@ -125,34 +253,24 @@ def main() -> None:
                 )
                 print(ticket.diff)
                 print(f"Review expires {ticket.expires_at.isoformat()}", flush=True)
-                if smoke:
-                    verify(session)
-                else:
-                    # After Ctrl+C, verify the empty sandbox and save the last review.
-                    with suppress(KeyboardInterrupt):
-                        uvicorn.run(
-                            review_app(session),
-                            host="127.0.0.1",
-                            port=8001,
-                            access_log=False,
-                            proxy_headers=False,
-                        )
-                if observe.identity(name) != snapshot.evidence.observation.workload:
-                    raise Blocked("source_changed")
-                sandbox.empty(name, scope)
-                directory = cluster.ROOT / ".local" / "safety"
-                directory.mkdir(parents=True, exist_ok=True)
-                path = directory / f"{ticket.scan_id}.review.json"
-                with path.open("x", encoding="utf-8") as stream:
-                    stream.write(session.inspect().model_dump_json(indent=2) + "\n")
-                print(f"Empty sandbox verified. Local record: {path.relative_to(cluster.ROOT)}")
+                try:
+                    if smoke:
+                        verify(session)
+                    else:
+                        supervise(session, check_recovery=args.action == "recovery")
+                finally:
+                    if observe.identity(name) != snapshot.evidence.observation.workload:
+                        raise Blocked("source_changed")
+                    sandbox.empty(name, scope)
+                    archive(session)
 
 
 if __name__ == "__main__":
     try:
         main()
     except Blocked as exc:
-        raise SystemExit(f"Blocked: {exc}") from None
+        print(f"Blocked: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
     except (
         OSError,
         ValidationError,
@@ -161,6 +279,7 @@ if __name__ == "__main__":
         QueryError,
         httpx2.HTTPError,
     ) as exc:
-        raise SystemExit(
-            f"Safety check unavailable ({type(exc).__name__}). Check local setup."
-        ) from None
+        print(
+            f"Safety check unavailable ({type(exc).__name__}). Check local setup.", file=sys.stderr
+        )
+        raise SystemExit(2) from None

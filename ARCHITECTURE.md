@@ -28,7 +28,7 @@ flowchart LR
     V -->|Proposal| G[Field and policy checks]
     G --> P2[Kubernetes dry run]
     P2 --> H[Local human review]
-    H -->|Decision| D
+    H -->|Checkpoint and decision history| D
     D -->|Single approved schedule| E[Isolated experiment runner]
     E --> L[k6 client load]
     L --> X[Temporary invoice replica]
@@ -50,7 +50,7 @@ The cost endpoint compares OpenCost's invoice workload allocation with a request
 
 The planner matches a workload version to its usage and cost window. For new plans it distinguishes container CPU updates from Prometheus scrape times and checks the result against application CPU time. It checks telemetry against the underlying samples and reconciles CPU and memory costs independently. The result explains which constraints determined the proposed requests or why the planner withheld a change. Autoscaled workloads receive risk projections only when the evidence supports them.
 
-The separate [review service](README.md#check-a-proposal-before-approval) checks the proposal with Open Policy Agent, confirms the admission guard rejects an invalid request and compares two server-side previews in a temporary namespace. The time-limited decision covers the measurements, modeled cost, exact diff and workload version. The service checks for newer scans before recording or consuming a decision. It cannot deploy a candidate or export a patch.
+The separate [review service](README.md#check-a-proposal-before-approval) checks the proposal with Open Policy Agent, confirms the admission guard rejects an invalid request and compares two server-side previews in a temporary namespace. The time-limited decision covers the measurements, modeled cost, exact diff and workload version. PostgreSQL stores the original review before the operator sees it. A restarted preview service rechecks that same review without extending its deadline. A reviewer can withdraw an approval until the runner claims it. One transaction records both the claim and the schedule. The review service cannot deploy a candidate or export a patch.
 
 The [experiment runner](README.md#test-the-experiment-harness) uses a separate, namespaced identity. It checks the live source, policy, previews and one-time database claim before each controlled trial. Only the disposable copy changes. The runner checks identity again before deletion and keeps trial samples and outcomes for offline replay.
 

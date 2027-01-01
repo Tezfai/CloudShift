@@ -88,27 +88,31 @@ def prompt(ticket: Ticket, protocol: Protocol) -> tuple[str, str]:
         row=10, columnspan=2, sticky="w", pady=4
     )
 
-    def submit(reject: bool) -> None:
+    def submit(action: str) -> None:
         nonlocal answer
         if (
             ticket.expires_at > datetime.now(UTC)
             and password.get()
-            and (reject or line.get() == required)
+            and (action in ("reject", "cancel") or line.get() == required)
         ):
-            answer = (password.get(), "reject" if reject else line.get())
+            answer = (password.get(), line.get() if action == "approve" else action)
             root.quit()
 
     bar = ttk.Frame(panel)
     bar.grid(row=11, columnspan=2, sticky="e", pady=(8, 0))
-    reject = ttk.Button(bar, text="Reject", command=lambda: submit(True), state="disabled")
-    reject.grid(row=0, column=0, padx=8)
+    cancel = ttk.Button(
+        bar, text="Cancel review", command=lambda: submit("cancel"), state="disabled"
+    )
+    cancel.grid(row=0, column=0)
+    reject = ttk.Button(bar, text="Reject", command=lambda: submit("reject"), state="disabled")
+    reject.grid(row=0, column=1, padx=8)
     approve = ttk.Button(
         bar,
         text=f"Approve {len(protocol.order)} trials",
-        command=lambda: submit(False),
+        command=lambda: submit("approve"),
         state="disabled",
     )
-    approve.grid(row=0, column=1)
+    approve.grid(row=0, column=2)
 
     def tick() -> None:
         seconds = ceil((ticket.expires_at - datetime.now(UTC)).total_seconds())
@@ -120,6 +124,7 @@ def prompt(ticket: Ticket, protocol: Protocol) -> tuple[str, str]:
         complete = present and line.get() == required
         approve.configure(state="normal" if complete else "disabled")
         reject.configure(state="normal" if present else "disabled")
+        cancel.configure(state="normal" if present else "disabled")
         if not present:
             message.set("Waiting for a token of 32 to 256 characters. Leave time for live checks.")
         elif not complete:

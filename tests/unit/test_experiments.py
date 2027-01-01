@@ -16,7 +16,7 @@ from scripts.trial_audit import diagnostics
 from tests.safety_data import fixture_gate
 from tests.trial_data import PROTOCOL, protocol_v6, setup_for, trials
 
-from cloudshift.approval import Receipt, Recommendation, ReviewSession
+from cloudshift.approval import Receipt, Recommendation, ReviewHistory, ReviewSession
 from cloudshift.experiments import Protocol, Setup, Trial, evaluate, paired
 from cloudshift.safety import Blocked, Scope, proposed_manifest
 from cloudshift.trial_store import Ledger
@@ -98,6 +98,21 @@ def saved_comparison(
     experiment.save(
         directory / "claimed.review.json", approved.model_copy(update={"status": "consumed"})
     )
+    if batch:
+        history = ReviewHistory(
+            review_id=ticket.review_id,
+            candidate_id=ticket.candidate_id,
+            reviewer=receipt.reviewer,
+            issued_at=ticket.issued_at,
+            opened_at=ticket.issued_at,
+            expires_at=ticket.expires_at,
+            decision=receipt,
+            consumed_at=receipt.decided_at,
+            cancelled_at=None,
+            expired=False,
+            status="consumed",
+        )
+        experiment.save(directory / "review.workflow.json", history)
     experiment.save(directory / "setup.json", setup)
     for t in rows:
         experiment.save(directory / f"{t.index:02d}.trial.json", t)
@@ -123,6 +138,29 @@ def test_v6_replay_requires_plan_host_record_and_pilot(
     host_file.write_bytes(original)
     (directory.parent / setup.protocol.design.calibration_id / "03.fault.json").touch()
     with pytest.raises(ValueError, match="did not reproduce"):
+        experiment.replay(setup.run_id)
+
+
+@pytest.mark.parametrize("saved_comparison", ["batch"], indirect=True)
+def test_v6_replay_requires_a_consistent_single_use_checkpoint(
+    saved_comparison: tuple[Path, Setup, list[Trial]],
+) -> None:
+    directory, setup, _ = saved_comparison
+    path = directory / "review.workflow.json"
+    original = json.loads(path.read_bytes())
+    for key, value in (
+        ("candidate_id", "0" * 64),
+        ("reviewer", "different"),
+        ("decision", None),
+        ("consumed_at", original["expires_at"]),
+        ("opened_at", original["expires_at"]),
+        ("cancelled_at", original["issued_at"]),
+    ):
+        path.write_text(json.dumps({**original, key: value}), encoding="utf8")
+        with pytest.raises(ValueError, match="Inconsistent review checkpoint"):
+            experiment.replay(setup.run_id)
+    path.rename(directory / "other.workflow.json")
+    with pytest.raises(FileNotFoundError):
         experiment.replay(setup.run_id)
 
 
@@ -516,7 +554,7 @@ def test_interactive_approval_cannot_be_piped() -> None:
 
 
 @pytest.mark.parametrize(
-    "case", ["confirm", "expired", "cancel", "wrong_token", "wrong_line", "reject"]
+    "case", ["confirm", "expired", "close", "cancel", "wrong_token", "wrong_line", "reject"]
 )
 def test_local_window_requires_the_same_authenticated_decision(
     case: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -532,14 +570,14 @@ def test_local_window_requires_the_same_authenticated_decision(
     line = "approve-experiment " + session.ticket.review_id
     if case == "wrong_line":
         line = "approve-experiment " + "0" * 64
-    if case == "reject":
-        line = "reject"
+    if case in ("reject", "cancel"):
+        line = case
     with (
         patch("sys.stdin.isatty", return_value=True),
         patch("sys.stdout.isatty", return_value=True),
         patch("scripts.experiment.prompt") as window,
     ):
-        if case == "cancel":
+        if case == "close":
             window.side_effect = Blocked("no_consent")
         window.return_value = (secret if case != "wrong_token" else "incorrect", line)
         if case == "confirm":
@@ -551,7 +589,12 @@ def test_local_window_requires_the_same_authenticated_decision(
     assert secret not in data + capsys.readouterr().out
     timing = experiment.ReviewTiming.model_validate_json(data)
     assert timing.finished_at >= timing.opened_at
-    assert (timing.submitted_at is None) == (case in ("wrong_token", "cancel"))
+    assert (timing.submitted_at is None) == (case in ("wrong_token", "close"))
+    if case == "cancel":
+        session.cancel.assert_called_once()
+        assert session.cancel.call_args.args[0].review_id == session.ticket.review_id
+    else:
+        session.cancel.assert_not_called()
     if case in ("confirm", "reject"):
         session.decide.assert_called_once()
         assert session.decide.call_args.args[1] == (
@@ -561,7 +604,7 @@ def test_local_window_requires_the_same_authenticated_decision(
         session.decide.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["secret_mismatch", "wrong_review", "reject", "confirm"])
+@pytest.mark.parametrize("case", ["secret_mismatch", "wrong_review", "reject", "cancel", "confirm"])
 def test_operator_confirms_one_exact_experiment(
     case: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -575,8 +618,8 @@ def test_operator_confirms_one_exact_experiment(
     answer = "approve-experiment " + session.ticket.review_id
     if case == "wrong_review":
         answer = "approve-experiment " + "0" * 64
-    if case == "reject":
-        answer = "reject"
+    if case in ("reject", "cancel"):
+        answer = case
     with (
         patch("sys.stdin.isatty", return_value=True),
         patch("sys.stdout.isatty", return_value=True),
@@ -594,6 +637,11 @@ def test_operator_confirms_one_exact_experiment(
     assert ("approve-experiment " + session.ticket.review_id in displayed) == (
         case != "secret_mismatch"
     )
+    if case == "cancel":
+        session.cancel.assert_called_once()
+        assert session.cancel.call_args.args[0].review_id == session.ticket.review_id
+    else:
+        session.cancel.assert_not_called()
     if case in ("reject", "confirm"):
         session.decide.assert_called_once()
         body, action = session.decide.call_args.args

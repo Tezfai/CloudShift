@@ -20,6 +20,7 @@ services:
       - ./infra/postgres/migrations/002_planning_evidence.sql:/docker-entrypoint-initdb.d/inventory-002.sql:ro
       - ./infra/postgres/migrations/003_approvals.sql:/docker-entrypoint-initdb.d/inventory-003.sql:ro
       - ./infra/postgres/migrations/004_trials.sql:/docker-entrypoint-initdb.d/inventory-004.sql:ro
+      - ./infra/postgres/migrations/005_review_checkpoints.sql:/docker-entrypoint-initdb.d/inventory-005.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "cloudshift"]
       interval: 1s

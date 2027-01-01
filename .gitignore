@@ -128,6 +128,13 @@ k6-v*-linux-amd64.tar.gz
 *.policy-input.json
 *.review.json
 *.review.json.*
+*.workflow.json
+*.workflow.json.*
+*.checkpoint.json
+*.checkpoint.json.*
+*.recovery.json
+*.recovery.json.*
+*.recovery.log.*
 *.rego.coverage
 opa_windows_amd64.exe
 opa_linux_amd64_static

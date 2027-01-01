@@ -23,10 +23,16 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
-def session(request: pytest.FixtureRequest) -> ReviewSession:
+def session() -> ReviewSession:
+    return make_session()
+
+
+def make_session(
+    *, experiment_digest: str | None = None, reviewer: str = "integration-fixture"
+) -> ReviewSession:
     writer = InventorySettings()
     settings = ReviewSettings(
-        approval_reviewer="integration-fixture", approval_token=SecretStr(secrets.token_urlsafe(32))
+        approval_reviewer=reviewer, approval_token=SecretStr(secrets.token_urlsafe(32))
     )
     assert writer.database_url is not None
     for url, role in (
@@ -37,7 +43,8 @@ def session(request: pytest.FixtureRequest) -> ReviewSession:
         config = conninfo_to_dict(url.get_secret_value())
         if (config["host"], config["dbname"], config["user"]) != ("127.0.0.1", "cloudshift", role):
             pytest.fail("Use the disposable PostgreSQL helper")
-    gate = fixture_gate(batch=getattr(request, "param", "") == "batch")
+    gate = fixture_gate(batch=experiment_digest is not None)
+    gate.experiment_digest = experiment_digest
     save(writer.inventory_database_url, gate.read_live().inventory)
     save_evidence(writer.inventory_database_url, gate.snapshot.evidence)
     return ReviewSession(settings, gate)
@@ -56,7 +63,12 @@ def test_approval_tables_are_separate_and_append_only(session: ReviewSession) ->
                 False,
             )
     with psycopg.connect(session.settings.approval_database_url.get_secret_value()) as db:
-        for name in ["safety.decisions", "safety.consumed"]:
+        for name in [
+            "safety.decisions",
+            "safety.consumed",
+            "safety.review_checkpoints",
+            "safety.review_cancellations",
+        ]:
             rights = db.execute(
                 """SELECT has_table_privilege(%s,'SELECT'),has_table_privilege(%s,'INSERT'),
                    has_table_privilege(%s,'UPDATE,DELETE,TRUNCATE'),

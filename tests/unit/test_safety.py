@@ -12,9 +12,10 @@ from uuid import uuid4
 import httpx2
 import pytest
 from pydantic import SecretStr, ValidationError
-from scripts import policy, sandbox
+from scripts import policy, recovery, safety, sandbox
 from tests.safety_data import fixture_gate
 
+from cloudshift.approval import ReviewSession
 from cloudshift.config import ReviewSettings
 from cloudshift.inventory import Object
 from cloudshift.safety import Blocked, Scope, allowed_pair, proposed_manifest
@@ -289,3 +290,158 @@ def test_short_reviewer_secret_cannot_leak_from_config() -> None:
             approval_database_url=SecretStr("postgresql://localhost/test"),
         )
     assert marker not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("codes", "state", "starts", "failure"),
+    [
+        ([0], "pending", 1, None),
+        ([1, 0], "pending", 2, None),
+        ([1, 0], "approved", 2, None),
+        ([1, 1], "pending", 2, "review_worker_stopped"),
+        ([2], "pending", 1, "review_worker_stopped"),
+        ([130], "pending", 1, "review_worker_stopped"),
+        ([1], "cancelled", 1, "review_not_resumable"),
+        ([1], "expired", 1, "review_not_resumable"),
+        ([1], "consumed", 1, "review_not_resumable"),
+    ],
+)
+def test_supervisor_restarts_only_the_same_review(
+    codes: list[int], state: str, starts: int, failure: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = Mock(spec=ReviewSession)
+    session.ticket = fixture_gate().prepare()
+    session.history.return_value.status = state
+    token = secrets.token_urlsafe(32)
+    session.settings = ReviewSettings(
+        approval_reviewer="fixture",
+        approval_token=SecretStr(token),
+        approval_database_url=SecretStr("postgresql://localhost/fixture"),
+    )
+    excluded = (
+        "INVENTORY_DATABASE_URL",
+        "DATABASE_URL",
+        "KUBECONFIG",
+        "OPENAI_API_KEY",
+        "GH_TOKEN",
+    )
+    for key in excluded:
+        monkeypatch.setenv(key, "unrelated")
+    with patch("scripts.safety.subprocess.run") as start:
+        start.side_effect = [subprocess.CompletedProcess([], code) for code in codes]
+        if failure:
+            with pytest.raises(Blocked, match=failure):
+                safety.supervise(session)
+        else:
+            safety.supervise(session)
+    assert start.call_count == starts
+    for call in start.call_args_list:
+        assert call.args[0][1:] == ["-m", "scripts.safety", "resume", session.ticket.review_id]
+        assert token not in str(call.args)
+        env = call.kwargs["env"]
+        assert not set(excluded).intersection(env)
+        assert env["APPROVAL_REVIEWER"] == "fixture" and env["APPROVAL_TOKEN"] == token
+    session.decide.assert_not_called()
+    session.consume.assert_not_called()
+    session.claim.assert_not_called()
+
+
+def test_preview_worker_cannot_reopen_a_controlled_experiment() -> None:
+    gate = fixture_gate()
+    gate.experiment_digest = "2" * 64
+    session = Mock(spec=ReviewSession)
+    session.ticket = gate.prepare()
+    with (
+        patch("scripts.safety.load_ticket", return_value=session.ticket),
+        patch("scripts.safety.cluster.active_cluster") as cluster,
+        patch("scripts.safety.subprocess.run") as run,
+    ):
+        with pytest.raises(Blocked, match="preview_only"):
+            safety.resume(Mock(spec=ReviewSettings), session.ticket.review_id)
+        with pytest.raises(Blocked, match="preview_only"):
+            safety.supervise(session)
+        cluster.assert_not_called()
+        run.assert_not_called()
+
+
+def test_no_recovery_with_wrong_cluster_or_expired_ticket() -> None:
+    ticket = fixture_gate().prepare()
+    with (
+        patch("scripts.safety.load_ticket", return_value=ticket),
+        patch("scripts.safety.cluster.active_cluster", return_value="other") as active,
+        patch("scripts.safety.cluster.run") as command,
+    ):
+        with pytest.raises(Blocked, match="wrong_cluster"):
+            safety.resume(Mock(spec=ReviewSettings), ticket.review_id)
+        with (
+            patch("scripts.safety.utcnow", return_value=ticket.expires_at),
+            pytest.raises(Blocked, match="review_expired"),
+        ):
+            safety.resume(Mock(spec=ReviewSettings), ticket.review_id)
+        active.assert_called_once()
+        command.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["ok", "clean_return", "failed_exit", "drift", "second_failure"])
+def test_fault_injection_requires_confirmed_interruption_and_stable_checkpoint(case: str) -> None:
+    session = Mock(spec=ReviewSession)
+    session.ticket = fixture_gate().prepare()
+    session.settings = ReviewSettings(
+        approval_reviewer="recovery-check",
+        approval_token=SecretStr(secrets.token_urlsafe(32)),
+        approval_database_url=SecretStr("postgresql://localhost/fixture"),
+    )
+    original = Mock(status="pending", decision=None, consumed_at=None, cancelled_at=None)
+    session.history.return_value = original
+    if case == "drift":
+        session.history.side_effect = [original, Mock(status="cancelled")]
+    workspaces: list[Path] = []
+
+    def run(
+        args: list[str], *, cwd: Path, env: dict[str, str], check: bool
+    ) -> subprocess.CompletedProcess[str]:
+        stage = "cancel" if workspaces else "interrupt"
+        assert args[-3:] == [session.ticket.review_id, "--probe", stage]
+        assert env["TEMP"] == env["TMP"] == env["TMPDIR"]
+        assert all(not item.exists() for item in workspaces)
+        directory = Path(env["TEMP"])
+        workspaces.append(directory)
+        # A worker that exits abruptly cannot clean its private files.
+        (directory / "worker-marker").touch()
+        if stage == "interrupt":
+            code = {"clean_return": 0, "failed_exit": 1}.get(case, recovery.INTERRUPTED)
+        else:
+            code = 1 if case == "second_failure" else 0
+        return subprocess.CompletedProcess(args, code)
+
+    with (
+        patch("scripts.safety.subprocess.run", side_effect=run),
+        patch("scripts.recovery.verify_withdrawal") as verify,
+    ):
+        if case == "ok":
+            safety.supervise(session, check_recovery=True)
+            verify.assert_called_once_with(session, original)
+        else:
+            error = (
+                "review_worker_stopped" if case == "second_failure" else "interruption_not_verified"
+            )
+            with pytest.raises(Blocked, match=error):
+                safety.supervise(session, check_recovery=True)
+            verify.assert_not_called()
+    assert len(workspaces) == (2 if case in ("ok", "second_failure") else 1)
+    assert all(not item.exists() for item in workspaces)
+    session.decide.assert_not_called()
+    session.claim.assert_not_called()
+
+
+def test_recovery_probe_refuses_the_operator_and_controlled_reviews() -> None:
+    session = Mock(spec=ReviewSession)
+    session.settings = Mock(approval_reviewer="operator")
+    session.ticket = fixture_gate().prepare()
+    with pytest.raises(Blocked, match="not_recovery_preview"):
+        recovery.pending(session)
+    session.settings.approval_reviewer = "recovery-check"
+    session.ticket = session.ticket.model_copy(update={"experiment_digest": "1" * 64})
+    with pytest.raises(Blocked, match="not_recovery_preview"):
+        recovery.pending(session)
+    session.history.assert_not_called()
