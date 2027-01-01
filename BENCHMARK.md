@@ -2,6 +2,8 @@
 
 ## Controlled comparison
 
+Optional AI reviews use the planning window available before an experiment. They cannot change the historical verdict. The single and multi-agent workflows have not yet been evaluated on a held-out corpus.
+
 Explore these ten trials in the [read-only dashboard](README.md#review-saved-experiments) or inspect the [de-identified summary](benchmarks/results/phase-9-invoice.json). The public summary omits the private records needed for a full replay. The dashboard’s synthetic memory spike is a separate policy example and contributes no measurements here.
 
 **Inconclusive. Keep the current requests.** In the latest completed comparison, Linux k6 ran on the local kind network from 10:48 to 12:23 UTC on 28 December 2026. Both baseline stability checks and the p99 regression check passed. The upper bound for p95 exceeded the 15% limit by 0.81 percentage points.

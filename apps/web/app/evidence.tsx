@@ -24,7 +24,9 @@ import {
   n,
   pct,
   qty,
+  text,
   time,
+  type AgentAnalysis,
   type Open,
   type Report,
   type Screen,
@@ -320,6 +322,113 @@ export function Workloads({ r, open, go }: Props) {
     </>
   );
 }
+function Advice({ item }: { item: AgentAnalysis }) {
+  const { evidence, risk, review } = item.findings;
+  const facts = item.facts.facts;
+  const [ref, select] = useState(evidence.evidence_refs[0]);
+  const cite = (refs: string[]) =>
+    refs.length
+      ? refs.map((key) => (
+          <button
+            key={key}
+            className="citation"
+            aria-pressed={ref === key}
+            onClick={() => select(key)}
+          >
+            {text(key)}
+          </button>
+        ))
+      : "None";
+  const checks = Array.from(
+    new Set([...risk.required_checks, ...review.required_validation]),
+  );
+  const tokens = item.steps.reduce(
+    (n, row) => n + row.input_tokens + row.output_tokens,
+    0,
+  );
+  return (
+    <section className="panel pad activity advice">
+      <div className="panel-head">
+        <h2>
+          {item.variant === "multi"
+            ? "Multi-agent review"
+            : "Single-agent review"}
+        </h2>
+        <span className="minor">
+          {date(item.at)} · {time(item.at)} UTC
+        </span>
+      </div>
+      <p className="minor">
+        Advisory only. This review used the original planning window without
+        later trial outcomes. The recorded verdict stands.
+      </p>
+      <List
+        items={[
+          [
+            "Evidence",
+            <>
+              {text(evidence.classification)} · focus{" "}
+              {text(evidence.recommended_focus)} {cite(evidence.evidence_refs)}
+            </>,
+          ],
+          ["Uncertainties", cite(evidence.uncertainties)],
+          [
+            "Risk",
+            <>
+              {risk.risk_level} {cite(risk.risk_factors)}
+            </>,
+          ],
+          ["Blockers", cite(risk.blockers)],
+          [
+            "Review",
+            <>
+              {review.support} {cite(review.evidence_refs)}
+            </>,
+          ],
+          ["Concerns", cite(review.concerns)],
+        ]}
+      />
+      <div className="info-box" aria-live="polite">
+        <b>{text(ref)}</b>
+        <span>{facts.find((f) => f.ref === ref)?.observation}</span>
+      </div>
+      <p className="body-copy">
+        <b>Suggested checks</b> · {checks.map(text).join(", ")}
+      </p>
+      <p className="minor">
+        {item.model} · {qty(tokens)} tokens · estimated USD {item.estimated_usd}
+      </p>
+      {item.steps.map((step, i) => (
+        <details key={i}>
+          <summary>
+            <b>
+              {text(step.role)} · attempt {step.attempt}
+            </b>
+            <span>
+              {text(step.status)} · {qty(step.elapsed_ms)} ms
+            </span>
+            <span className="end-icon">+</span>
+          </summary>
+          <div className="event-body">
+            <p>
+              {qty(step.input_tokens)} input tokens · {qty(step.output_tokens)}{" "}
+              output tokens
+            </p>
+            <p>
+              Input <code>{step.input_digest}</code>
+            </p>
+            {step.output_digest && (
+              <p>
+                Output <code>{step.output_digest}</code>
+              </p>
+            )}
+          </div>
+        </details>
+      ))}
+    </section>
+  );
+}
+
 type Event = {
   at: string;
   label: string;
@@ -416,50 +525,93 @@ export function Timeline({ r, open }: { r: Report; open: Open }) {
     action: () => open("rules"),
   });
   return (
-    <section className="panel pad activity">
-      <div className="panel-head">
-        <h2>Experiment timeline</h2>
-        <span className="minor">{date(r.start)} · UTC</span>
-      </div>
-      <p className="minor">
-        Recorded events for this run. Expand any event to inspect its evidence.
-      </p>
-      {events.map((ev, i) => (
-        <details key={i} open={i === 0}>
-          <summary>
-            <time title={date(ev.at)}>{time(ev.at, true)}</time>
-            <span className="swatch purple">
-              <ev.icon />
-            </span>
-            <b>{ev.label}</b>
-            <span className="end-icon">+</span>
-          </summary>
-          <div className="event-body">
-            <p>{ev.detail}</p>
-            {ev.input && (
-              <p>
-                Input <code>{ev.input}</code>
-              </p>
-            )}
-            {ev.output && (
-              <p>
-                Record <code>{ev.output}</code>
-              </p>
-            )}
-            {ev.action && (
-              <button className="text-btn accent" onClick={ev.action}>
-                <FileCode2 />
-                Inspect evidence
-                <ArrowRight />
-              </button>
-            )}
+    <>
+      {a?.planning_facts?.length ? (
+        <section className="panel pad activity advice">
+          <div className="panel-head">
+            <h2>Planning evidence</h2>
+            <span className="minor">Before testing</span>
           </div>
-        </details>
+          <p className="minor">
+            These are the facts available to the analysts when reviewing this
+            proposal. They exclude trial outcomes, cluster identifiers and
+            reviewer details.
+          </p>
+          <details className="input-preview">
+            <summary>
+              <FileCode2 size={18} />
+              <b>Inspect {a.planning_facts.length} model inputs</b>
+              <span className="end-icon">+</span>
+            </summary>
+            <dl>
+              {a.planning_facts.map(({ ref, observation }) => (
+                <div key={ref}>
+                  <dt>{ref}</dt>
+                  <dd>{observation}</dd>
+                </div>
+              ))}
+            </dl>
+          </details>
+          {!a.analyses?.length && (
+            <p className="minor">
+              No matching AI review is available. You can inspect these facts
+              offline.
+            </p>
+          )}
+          <button className="text-btn accent" onClick={() => open("replay")}>
+            Inspect locally <ArrowRight />
+          </button>
+        </section>
+      ) : null}
+      {a?.analyses?.map((item) => (
+        <Advice key={item.variant} item={item} />
       ))}
-      <button className="button" onClick={() => open("replay")}>
-        <History />
-        Run details
-      </button>
-    </section>
+      <section className="panel pad activity">
+        <div className="panel-head">
+          <h2>Experiment timeline</h2>
+          <span className="minor">{date(r.start)} · UTC</span>
+        </div>
+        <p className="minor">
+          Recorded events for this run. Expand any event to inspect its
+          evidence.
+        </p>
+        {events.map((ev, i) => (
+          <details key={i} open={i === 0}>
+            <summary>
+              <time title={date(ev.at)}>{time(ev.at, true)}</time>
+              <span className="swatch purple">
+                <ev.icon />
+              </span>
+              <b>{ev.label}</b>
+              <span className="end-icon">+</span>
+            </summary>
+            <div className="event-body">
+              <p>{ev.detail}</p>
+              {ev.input && (
+                <p>
+                  Input <code>{ev.input}</code>
+                </p>
+              )}
+              {ev.output && (
+                <p>
+                  Record <code>{ev.output}</code>
+                </p>
+              )}
+              {ev.action && (
+                <button className="text-btn accent" onClick={ev.action}>
+                  <FileCode2 />
+                  Inspect evidence
+                  <ArrowRight />
+                </button>
+              )}
+            </div>
+          </details>
+        ))}
+        <button className="button" onClick={() => open("replay")}>
+          <History />
+          Run details
+        </button>
+      </section>
+    </>
   );
 }

@@ -79,7 +79,51 @@ export interface Trace {
   oom: number;
   coverage: number;
 }
+interface PlanningFact {
+  ref: string;
+  observation: string;
+}
+export interface AgentAnalysis {
+  at: string;
+  variant: "single" | "multi";
+  model: string;
+  estimated_usd: string;
+  steps: {
+    role: string;
+    attempt: number;
+    elapsed_ms: number;
+    input_tokens: number;
+    output_tokens: number;
+    input_digest: string;
+    output_digest: string | null;
+    status: string;
+  }[];
+  facts: { facts: PlanningFact[] };
+  findings: {
+    evidence: {
+      classification: string;
+      evidence_refs: string[];
+      recommended_focus: string;
+      uncertainties: string[];
+      confidence: number;
+    };
+    risk: {
+      risk_level: string;
+      risk_factors: string[];
+      required_checks: string[];
+      blockers: string[];
+    };
+    review: {
+      support: string;
+      concerns: string[];
+      required_validation: string[];
+      evidence_refs: string[];
+    };
+  };
+}
 interface Audit {
+  planning_facts?: PlanningFact[];
+  analyses?: AgentAnalysis[];
   reviewed: string;
   issued: string;
   approved: string;

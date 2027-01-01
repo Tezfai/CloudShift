@@ -27,6 +27,32 @@ With no local archive, the dashboard shows a [de-identified example](benchmarks/
 
 Use **View criteria** to compare both settings and inspect the confidence intervals. **Workloads** shows the observation samples, **View diff** shows the exact request edits and **Activity** connects review events to trials. Filter the trial table before exporting a CSV. The **Safety demo** uses synthetic samples to show why a brief memory spike can rule out a cut. None of these actions approves or deploys a change.
 
+## Inspect a plan with AI
+
+Start with a saved local planning scan. For the same comparison the dashboard selects, run
+
+```sh
+uv run --locked python -m scripts.agents --comparison latest
+```
+
+This offline command verifies the original decision and displays the observations that an analyst would see. It never sends a model request. Use `--comparison <run_id>` for a specific experiment, `--scan <scan_uuid>` for one planning scan or `--latest` for the most recently saved plan. The public dashboard example lacks private replay inputs.
+
+For a local comparison, open **Activity → Planning evidence** to inspect all eight facts that would go to the model. This preview works with AI disabled.
+
+To opt into paid analysis, set the agent variables from [.env.example](.env.example) in the process environment or an ignored root `.env`. Use the process environment if your workspace syncs to cloud storage. Set `LLM_PROVIDER=openai` and supply a [project API key](https://platform.openai.com/api-keys) in `OPENAI_API_KEY`. Allow the configured model and POST requests to `/v1/responses/input_tokens` and `/v1/responses`.
+
+Use `uv run --locked python -m scripts.agents --check` to validate settings without sending a request. Add `--trace` to check the optional tracing settings as well. Check the [model rates](https://developers.openai.com/api/docs/models/gpt-5.4-mini) and your budget before using `--live`.
+
+```sh
+uv run --locked python -m scripts.agents --comparison latest --variant multi --live
+```
+
+The three roles assess resource headroom, identify risks and review the proposed tradeoff. Use `--variant single` for one combined assessment. Each invocation has its own limits. Both variants see the same measured facts, with no later trial results. Generated conclusions must cite those facts. An abstention stops before the model. An unavailable model leaves the original decision intact.
+
+Reports stay in `.local/analysis/`. Restart the dashboard to see matching reviews under **Activity**. Select a citation to inspect the measurement. Expand a generation to see timing, token counts and digests. Cost estimates use the model rate card and are separate from workload allocations. A timeout may leave a reserved amount with unknown actual usage.
+
+Remote traces are optional. To send only operational metadata to LangSmith's US endpoint, supply a [workspace key](https://docs.langchain.com/langsmith/create-account-api-key) with permission to create runs in the target project, set `LANGSMITH_PROJECT`, `LANGSMITH_API_KEY` and `LANGSMITH_TRACING=true`, then add `--trace` to a live request. Set `LANGSMITH_WORKSPACE_ID` for a key spanning workspaces. Review plan costs and data handling first. Prompts, model content and identifiers from the cluster are excluded.
+
 ## Test the experiment harness
 
 The [v6 baseline diagnostic](BENCHMARK.md#baseline-smoke-results) completed 960 measured requests with zero errors or drops. Windows memory use exceeded the reserve for a longer run. The comparison above used an earlier version. Prefer a quiet, dedicated x86-64 Linux machine with a local Docker Engine. Windows with Docker Desktop and host monitoring is also supported. Run from Windows directly when using Docker Desktop. WSL cannot monitor the outer Windows host.

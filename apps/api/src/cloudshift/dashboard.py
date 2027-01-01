@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import AwareDatetime, Field
 
+from cloudshift.agent_evidence import Fact
+from cloudshift.agents import AnalysisView
 from cloudshift.evidence import Observation, UsageSamples
 from cloudshift.experiments import (
     Arm,
@@ -36,6 +38,8 @@ class Audit(Record):
     preview: Digest | None = None
     review: Digest | None = None
     resource_version: str | None = None
+    planning_facts: tuple[Fact, ...] = Field(default=(), exclude_if=lambda v: not v)
+    analyses: list[AnalysisView] = Field(default_factory=list, exclude_if=lambda v: not v)
 
 
 class Trace(Record):

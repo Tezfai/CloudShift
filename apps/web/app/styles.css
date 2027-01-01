@@ -957,6 +957,54 @@ footer {
   max-width: 920px;
   margin: auto;
 }
+.activity.advice {
+  margin-bottom: 20px;
+}
+.advice .citation {
+  background: var(--lilac);
+  color: var(--brand);
+  font-weight: 550;
+  padding: 3px 8px;
+  margin: 2px 0 2px 5px;
+  border-radius: 6px;
+}
+.advice .citation[aria-pressed="true"] {
+  background: #5d41d6;
+  color: white;
+}
+.advice .info-box {
+  padding: 14px;
+  line-height: 1.6;
+}
+.advice .info-box b {
+  text-transform: uppercase;
+}
+.advice .panel-head {
+  flex-wrap: wrap;
+}
+.input-preview dl > div {
+  display: grid;
+  grid-template-columns: 70px 1fr;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--soft);
+  line-height: 1.55;
+}
+.input-preview dt {
+  color: var(--brand);
+  font-weight: 560;
+}
+.input-preview dd {
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+.input-preview summary > svg {
+  flex: none;
+  color: var(--brand);
+}
+.advice details .event-body {
+  margin-left: 0;
+}
 .activity details {
   border-top: 1px solid var(--line);
 }

@@ -10,13 +10,36 @@ from fastapi.staticfiles import StaticFiles
 from scripts import experiment
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from cloudshift import agent_evidence, agents
 from cloudshift.dashboard import Archive, Audit, Report, project, rejection, trace
 from cloudshift.inventory import digest
+from cloudshift.planner import Review
 from cloudshift.safety import Blocked
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "apps" / "web" / "out"
 SAMPLE = ROOT / "benchmarks" / "results" / "phase-9-invoice.json"
+
+
+def analyses(plan: Review) -> list[agents.AnalysisView]:
+    """Show the newest consistent advice per variant without changing the verdict."""
+    latest: dict[str, agents.AnalysisView] = {}
+    directory = ROOT / ".local" / "analysis"
+    if not directory.is_dir() or directory.is_symlink():
+        return []
+    for path in directory.glob("*.analysis.json"):
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 128_000:
+                continue
+            saved = agents.Report.model_validate_json(path.read_bytes())
+            if path.name != f"{saved.run_id}.analysis.json":
+                continue
+            view = agents.linked(saved, plan)
+            if view.variant not in latest or view.at > latest[view.variant].at:
+                latest[view.variant] = view
+        except (OSError, ValueError, ArithmeticError, RuntimeError):
+            continue
+    return sorted(latest.values(), key=lambda v: v.at, reverse=True)
 
 
 def report(run_id: str) -> Report:
@@ -28,6 +51,7 @@ def report(run_id: str) -> Report:
     allocation = plan.evidence.cost
     if not allocation or not ticket.basis:
         raise ValueError("missing_review_context")
+    facts = agent_evidence.project(plan)
     return project(
         setup,
         rows,
@@ -43,6 +67,8 @@ def report(run_id: str) -> Report:
             preview=ticket.admitted_digest,
             review=ticket.review_id,
             resource_version=ticket.resource_version,
+            planning_facts=facts.facts if facts else (),
+            analyses=analyses(plan),
         ),
         source=trace(plan.evidence.observation, allocation.workload_allocation_cost.total),
         profile=plan.decision.profile,

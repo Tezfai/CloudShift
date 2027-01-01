@@ -22,6 +22,9 @@ flowchart LR
     D -->|Workload history and evidence| A
     A --> S[Deterministic planner]
     S --> V[Request diff or abstention]
+    V -->|Verified proposal| F[Selected evidence]
+    F -->|Optional| M[Advisory analysis]
+    M -->|Cited findings| UI
     V -->|Proposal| G[Field and policy checks]
     G --> P2[Kubernetes dry run]
     P2 --> H[Local human review]
@@ -38,6 +41,8 @@ flowchart LR
 The observation CLI checks workload identity and sample coverage before reporting resource usage and application performance. Raw observations stay on the developer's machine. The [sample results](BENCHMARK.md) explain what the measurements show.
 
 The [dashboard](README.md#review-saved-experiments) runs separately on localhost. FastAPI serves a static Next.js interface and one read-only snapshot of replayed reports. It checks the saved decisions against their inputs at startup. The browser receives selected measurements and review metadata. It has no path to the executor or approval service.
+
+The optional [analysis command](README.md#inspect-a-plan-with-ai) replays a historical plan and selects eight facts about resource demand, reliability, cost and the proposed change. LangGraph runs either a single assessment or separate evidence, risk and review steps. The model receives no credentials, manifests or later outcomes. Local code checks structured responses against the source and enforces per-run budgets. Matching advice appears separately from the experimental verdict. The approval and deployment services never consume model output.
 
 The inventory collector stores resource requests, limits, replica counts and related autoscaling and disruption constraints. The API reads current and historical snapshots from PostgreSQL without direct Kubernetes access. Full manifests and environment values stay out of the database.
 

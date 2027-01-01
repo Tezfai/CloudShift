@@ -23,6 +23,8 @@ def test_projection_uses_verified_evidence(
     assert not data.sample and data.incomplete == data.unverifiable == 0
     current = next(r for r in data.reports if r.id == setup.run_id)
     assert current.audit and current.audit.review == setup.review_id
+    assert len(current.audit.planning_facts) == 8
+    assert not current.audit.analyses
     assert current.audit.reviewer_alias and "fixture" not in data.model_dump_json()
     assert current.status == "accepted" and current.trace and current.policy
     assert current.proposed == setup.proposed
@@ -69,6 +71,7 @@ def test_public_example_preserves_measured_uncertainty(
     assert data.sample and len(data.reports) == 1
     sample = data.reports[0]
     assert sample.id == "example" and not sample.cluster and sample.audit
+    assert not sample.audit.planning_facts and not sample.audit.analyses
     assert sample.audit.reviewer_alias is sample.audit.review is None
     assert sample.audit.evidence is sample.audit.policy is sample.audit.preview is None
     assert sample.status == "inconclusive" and sample.reasons == ("p95_uncertain",)

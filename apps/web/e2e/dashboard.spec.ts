@@ -118,3 +118,83 @@ test("wide tables scroll inside their panels on narrow screens", async ({
     await button(page, "Close panel").click();
   }
 });
+
+test("a simulated advisory links to its facts without replacing the decision", async ({
+  page,
+}) => {
+  await page.route("**/api/dashboard", async (route) => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.reports[0].audit.analyses = [
+      {
+        at: data.reports[0].end,
+        variant: "multi",
+        model: "test fixture",
+        estimated_usd: "0.001",
+        steps: [
+          {
+            role: "evidence",
+            attempt: 1,
+            elapsed_ms: 32,
+            input_tokens: 132,
+            output_tokens: 42,
+            input_digest: "simulation",
+            output_digest: "simulation",
+            status: "validated",
+          },
+        ],
+        facts: {
+          facts: [
+            { ref: "cpu", observation: "Simulated CPU observation" },
+            { ref: "window", observation: "Simulated short window" },
+          ],
+        },
+        findings: {
+          evidence: {
+            classification: "uncertain",
+            recommended_focus: "observe",
+            evidence_refs: ["cpu"],
+            uncertainties: ["window"],
+            confidence: 0.5,
+          },
+          risk: {
+            risk_level: "medium",
+            risk_factors: ["window"],
+            blockers: [],
+            required_checks: ["load_shape"],
+          },
+          review: {
+            support: "insufficient",
+            concerns: ["window"],
+            evidence_refs: ["cpu"],
+            required_validation: ["repeat_windows"],
+          },
+        },
+      },
+    ];
+    data.reports[0].audit.planning_facts =
+      data.reports[0].audit.analyses[0].facts.facts;
+    await route.fulfill({ response, json: data });
+  });
+  await page.reload();
+  await button(page, "Activity").click();
+  const preview = page.locator(".input-preview");
+  await preview.getByText("Inspect 2 model inputs").click();
+  await expect(preview.getByText("Simulated short window")).toBeVisible();
+  const advice = page
+    .locator(".advice")
+    .filter({ hasText: "Multi-agent review" });
+  await expect(advice).toContainText("Simulated CPU observation");
+  await advice.getByRole("button", { name: "window" }).first().click();
+  await expect(advice).toContainText("Simulated short window");
+  await advice.locator("summary").first().click();
+  await expect(advice.getByText(/132 input tokens/)).toBeVisible();
+  await page.setViewportSize({ width: 320, height: 800 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
+  await button(page, "Experiments").click();
+  await expect(page.locator(".gate-panel")).toContainText(
+    "Keep current requests",
+  );
+});

@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field, StrictBool, ValidationInfo, field_validator
+from pydantic import AwareDatetime, Field, StrictBool, ValidationInfo, field_validator
 
 from cloudshift.cpu import MAX_SOURCE_GAP
 from cloudshift.evidence import (
@@ -386,3 +386,21 @@ def analyze(
         scaling_checks=checks,
         candidate=candidate,
     )
+
+
+class Review(Record):
+    """All normalized inputs for reproducing a historical decision offline."""
+
+    reviewed_at: AwareDatetime
+    workload: StoredWorkload
+    evidence: PlanningEvidence
+    decision: Decision
+
+    def verify(self, scan_id: UUID) -> None:
+        if (
+            self.workload.scan_id != scan_id
+            or self.evidence.scan_id != scan_id
+            or self.decision
+            != analyze(self.workload, self.evidence, self.decision.profile, self.reviewed_at)
+        ):
+            raise RuntimeError("Historical review does not reproduce")

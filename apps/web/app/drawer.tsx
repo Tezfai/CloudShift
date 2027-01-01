@@ -687,6 +687,19 @@ function Replay({ r }: { r: Report }) {
               Clipboard access is off. Select the command above to copy it.
             </p>
           )}
+          {r.audit?.evidence && (
+            <>
+              <h3>Original planning evidence</h3>
+              <p>
+                Inspect the exact pre-trial facts locally. This command makes no
+                model calls. Saved advisory reviews appear in Activity after
+                restarting the dashboard.
+              </p>
+              <code className="command">
+                uv run --locked python -m scripts.agents --comparison {r.id}
+              </code>
+            </>
+          )}
         </>
       ) : (
         <p>

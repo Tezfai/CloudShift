@@ -12,15 +12,16 @@ from uuid import UUID
 import httpx2
 import psycopg
 from fastapi.testclient import TestClient
-from pydantic import AwareDatetime, HttpUrl, ValidationError
+from pydantic import HttpUrl, ValidationError
 from scripts import cluster, cost, inventory, observe, workstation
 
 from cloudshift import evidence, opencost
 from cloudshift.config import InventorySettings, Settings
-from cloudshift.inventory import Record, Scan, Workload
+from cloudshift.inventory import Scan, Workload
 from cloudshift.inventory_store import InventoryConflict, StoredWorkload, save
 from cloudshift.main import create_app
-from cloudshift.planner import Decision, Host, PlanningEvidence, analyze
+from cloudshift.planner import Decision, Host, PlanningEvidence
+from cloudshift.planner import Review as Review
 from cloudshift.planning_api import save_evidence
 from cloudshift.services import QueryError
 
@@ -127,24 +128,6 @@ def collect(
         traffic=traffic,
         host=capacity(first, last),
     )
-
-
-class Review(Record):
-    """All normalized inputs for reproducing a historical decision offline."""
-
-    reviewed_at: AwareDatetime
-    workload: StoredWorkload
-    evidence: PlanningEvidence
-    decision: Decision
-
-    def verify(self, scan_id: UUID) -> None:
-        if (
-            self.workload.scan_id != scan_id
-            or self.evidence.scan_id != scan_id
-            or self.decision
-            != analyze(self.workload, self.evidence, self.decision.profile, self.reviewed_at)
-        ):
-            raise RuntimeError("Historical review does not reproduce")
 
 
 def report_path(scan_id: UUID) -> Path:

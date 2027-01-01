@@ -69,6 +69,14 @@ kubeconfig-*
 
 # Local data, service state and unreviewed evidence
 .local/
+.langgraph_api/
+.langsmith/
+*.analysis.json
+*.analysis.json.*
+*.trace.json
+*.trace.json.*
+*.trace.jsonl
+*.trace.jsonl.*
 /.cache/
 /artifacts/
 /tmp/
