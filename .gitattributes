@@ -1,5 +1,9 @@
 # Keep cross-platform tooling and container inputs consistent.
 *.py text eol=lf
+benchmarks/development/*.csv text eol=lf
+benchmarks/recommender/*.go text eol=lf
+benchmarks/recommender/go.mod text eol=lf
+benchmarks/recommender/go.sum text eol=lf
 *.js text eol=lf
 *.mjs text eol=lf
 *.ts text eol=lf

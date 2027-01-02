@@ -44,7 +44,7 @@ src = ["apps/api/src"]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
 
 [tool.mypy]
-files = ["apps/api/src", "scripts", "benchmarks/workloads", "tests"]
+files = ["apps/api/src", "scripts", "benchmarks", "tests"]
 explicit_package_bases = true
 mypy_path = ["apps/api/src"]
 python_version = "3.12"

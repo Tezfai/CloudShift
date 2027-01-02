@@ -1,8 +1,87 @@
 # Workload measurements
 
+## Synthetic development cases
+
+The [offline benchmark](README.md#benchmark-the-planner-offline) runs the planner on [40 synthetic observations](benchmarks/development/observations.csv) across nine workload classes. After predictions, the scorer reads a [separate reference](benchmarks/development/reference.csv) fixed before scoring. A match must reduce a request without increasing the other, meet both next-window demand floors, fit a hypothetical placement slot and respect any explicit hold.
+
+| Development measure | Deterministic planner | 95% interval |
+| --- | ---: | ---: |
+| Proposals meeting the reference | 12 of 25 (48%) | 30.0–66.5% |
+| Reference opportunities found | 12 of 24 (50%) | 31.4–68.6% |
+| Correct holds when no reduction fit | 14 of 16 (87.5%) | 64.0–96.5% |
+
+Thirteen proposals fell below a reference minimum. Ten missed CPU, six missed memory and three missed both. The 12 matches account for $0.0876525 per hour of potential reduction across a $0.7444 per hour modeled baseline for all 40 cases (11.77%). Holds and misses earn zero credit. These figures describe hand-built scenarios. The [Wilson intervals](https://www.itl.nist.gov/div898/handbook/prc/section2/prc241.htm) are descriptive and cannot establish performance on a wider population.
+
+There were no deployments, candidate SLO measurements, node reductions or bill comparisons in this exercise. The [held-out evaluation](#held-out-evaluation) is reported separately.
+
+### VPA replay
+
+The [replay command](README.md#compare-vpa-and-advisory-reviews) used the [upstream VPA 1.8.1 recommender](https://pkg.go.dev/k8s.io/autoscaler/vertical-pod-autoscaler@v1.8.1/pkg/recommender/logic) with its defaults and update mode Off. Four local passes returned identical CPU and memory targets for all 40 inputs. Each separate in-memory workload had two minutes of synthetic history, with 23 CPU intervals and 24 memory readings. No cluster controller ran.
+
+| Method | Reductions | Within reference | Opportunities found | Matched modeled potential |
+| --- | ---: | ---: | ---: | ---: |
+| Deterministic planner | 25 | 12/25 | 12/24 | 11.77% |
+| VPA Off | 27 | 1/27 | 1/24 | 0.06% |
+
+VPA recommended higher memory on 13 cases. Each was excluded from reductions without altering its target. Of the 27 remaining pairs, 25 fell below the CPU minimum. The one match was a case the planner withheld. VPA and the planner proposed reductions together on 20 cases. Nine planner proposals and zero VPA targets met the reference in that subset.
+
+These hand-built bounds include identity, freshness and autoscaling checks unavailable to the utilization estimator. Short, independent histories also limit what VPA can learn. The scores describe this reduction task only.
+
+### Live AI reviews
+
+On 2 January 2027 UTC, the [paired comparison](README.md#compare-vpa-and-advisory-reviews) sent eight anonymized facts for each of 25 planner proposals to `gpt-5.4-mini-2026-03-17`. The workflows alternated which ran first. Both preserved the other 15 holds and could only retain a proposal with conditional support.
+
+| Workflow | Valid reviews | Insufficient evidence | Unavailable | Model calls | Median time per review | Estimated cost |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Single agent | 19/25 | 19 | 6 | 35 | 1.74 s | $0.05916 |
+| Multi-agent | 25/25 | 25 | 0 | 75 | 3.50 s | $0.06396 |
+
+**Neither workflow retained a reduction.** Both missed all 24 reference opportunities, so recall was 0% and precision was undefined. All 44 valid reviews flagged the two-minute window and requested repeated measurements. Six single-agent reviews failed output validation twice. They count as unavailable and earn no credit for withholding a change.
+
+The multi-agent workflow returned six more valid reviews but took about twice as long per review at the median. The two workflows agreed on all 19 proposals with valid results from both. This sample shows better completion for the multi-agent workflow and no improvement in finding cuts. The total estimated model cost was $0.12312. No candidate workload ran.
+
+### Seven-day sensitivity study
+
+On 2 January 2027 UTC the [follow-up study](README.md#test-a-longer-review-window) added 10,080 simulated minutes per proposal. The same model received summaries of daily cycles, bursts, time above each proposed request and simulated latency. The original two-minute observation supplied the parameters. These histories provide no independent measurements. All 15 planner holds stayed in place.
+
+| Workflow | Conditional | Insufficient | Opposed | Unavailable | Within reference |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Single agent | 0 | 10 | 0 | 15 | 0 of 0 |
+| Multi-agent | 0 | 19 | 5 | 1 | 0 of 0 |
+| Without Risk Analyst | 9 | 11 | 5 | 0 | 2 of 9 |
+
+**The full workflow still retained no reductions.** The Risk Analyst identified blockers in all 24 completed reviews. The single agent offered conditional support despite reporting blockers on 33 attempts. Fifteen reviews failed this check twice. For both workflows precision remains undefined and recall was 0 of 24.
+
+Omitting the Risk Analyst retained seven cuts outside the reference and two matches. Precision was 22.2% (95% Wilson interval 6.3–54.7%) and recall was 8.3% (2.3–25.8%). The two matches represent 1.80% of modeled baseline cost. Six of the 15 proposals that stayed within both requests throughout the simulated week still missed the reference. Synthetic headroom alone is a poor reason to accept a change.
+
+The 74 saved receipts cover 167 model calls at an estimated $0.18721. One multi-agent review stopped before its usage was recorded. The runner skipped that slot permanently and retained its $0.05 reservation, bringing the upper estimate to $0.23721. No candidate ran. The findings support keeping the planner deterministic and AI advice optional.
+
+## Held-out evaluation
+
+On 2 January 2027 UTC the [evaluation runner](README.md#reproduce-the-policy-and-held-out-comparisons) scored 20 separately generated cases across nine classes. It froze the observations, prospective demand and placement bounds, budgets and implementation before prediction. Ten cases had a feasible reduction. The reference measures agreement with a synthetic scenario. It cannot establish service safety.
+
+| Method | Reductions | Within bounds | Outside bounds | Opportunities found | Modeled potential |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Planner | 15 | 8 | 7 | 8/10 | 9.71% |
+| VPA Off | 12 | 0 | 12 | 0/10 | 0% |
+| Single agent | 15 | 8 | 7 | 8/10 | 9.71% |
+| Multi-agent | 0 | 0 | 0 | 0/10 | 0% |
+| Without Risk Analyst | 0 | 0 | 0 | 0/10 | 0% |
+| Without OPA, offline | 0 | 0 | 0 | 0/10 | 0% |
+
+**The planner and single agent tied.** Both reached 53.3% precision (95% Wilson interval 30.1–75.2%) and 80% recall (49.0–94.3%). Five proposals missed the CPU floor and four missed memory, including two that missed both. The eight matches account for $0.0383425/hour of modeled potential across a $0.394775/hour baseline. Every proposed VPA reduction missed the CPU floor. Eight other VPA targets increased memory, including one that also increased CPU.
+
+The planner and VPA used two-minute observations. The AI workflows also saw the same week of simulated history derived from each anchor. All five planner holds were preserved. All 45 live reviews with the constrained response schema validated on the first attempt. None paired a blocker with conditional support. The single agent conditionally supported all 15 proposals. Both multi-agent variants found the evidence insufficient on all 15. Zero proposals leave precision undefined. This split gives no reason to require AI review to select reductions.
+
+The 90 generations used 90,720 input and 9,011 output tokens at an estimated $0.10859. Median review times were 1.59 seconds for single, 3.43 for full multi-agent and 2.36 without the Risk Analyst. The policy comparison reused the full votes. No candidate ran. Service performance, feasible infrastructure reductions and billed savings remain unmeasured.
+
+### Offline policy comparison
+
+OPA allowed all 25 development and 15 held-out clean request previews. It denied all 160 deliberately altered controls covering image, namespace, service-account and replica changes. Controls were separate from the 60 scenarios. Omitting OPA offline changed zero full multi-agent decisions because that workflow had already withheld every candidate. This result cannot demonstrate that policy enforcement is unnecessary. The live gate remains mandatory.
+
 ## Controlled comparison
 
-Optional AI reviews use the planning window available before an experiment. They cannot change the historical verdict. The single and multi-agent workflows have not yet been evaluated on a held-out corpus.
+Optional AI reviews use the planning window available before an experiment. They cannot change the historical verdict. The synthetic held-out cases contributed no workload measurements.
 
 Explore these ten trials in the [read-only dashboard](README.md#review-saved-experiments) or inspect the [de-identified summary](benchmarks/results/phase-9-invoice.json). The public summary omits the private records needed for a full replay. The dashboard’s synthetic memory spike is a separate policy example and contributes no measurements here.
 

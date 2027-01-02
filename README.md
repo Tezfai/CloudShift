@@ -27,6 +27,70 @@ With no local archive, the dashboard shows a [de-identified example](benchmarks/
 
 Use **View criteria** to compare both settings and inspect the confidence intervals. **Workloads** shows the observation samples, **View diff** shows the exact request edits and **Activity** connects review events to trials. Filter the trial table before exporting a CSV. The **Safety demo** uses synthetic samples to show why a brief memory spike can rule out a cut. None of these actions approves or deploys a change.
 
+## Benchmark the planner offline
+
+Run the deterministic planner on 40 synthetic development cases. From the repository root with Python and uv installed, run
+
+```sh
+uv run --locked python -m scripts.benchmark run
+uv run --locked python -m scripts.benchmark verify
+```
+
+Open `rows.benchmark.csv` and `summary.benchmark.json` in the printed directory under `.local/benchmarks/`. Each row shows the current requests, proposal, reason for holding, and any [reference violations](BENCHMARK.md#synthetic-development-cases). Verification regenerates all five artifacts and compares their contents without replacing existing files. Neither command needs a cluster, a database or an API key.
+
+An optional [VPA Off-mode projection](benchmarks/vpa.py) can be replayed with `--vpa NAME.vpa.json` on both commands. Put the file directly in `.local/benchmarks/`. Match every case ID and observation hash from `inputs.benchmark.json`. Record missing recommendations explicitly. This checks the projection against the inputs and cannot authenticate its origin.
+
+### Compare VPA and advisory reviews
+
+With Docker running, build the [upstream VPA adapter](benchmarks/recommender/main.go) and replay the same 40 windows. The first build downloads the pinned Go image and dependencies. The two recommendation runs have no network access or Kubernetes credentials.
+
+```sh
+uv run --locked python -m scripts.vpa
+uv run --locked python -m scripts.compare prepare
+```
+
+Open the [VPA comparison](BENCHMARK.md#vpa-replay) or verify the saved targets offline with `uv run --locked python -m scripts.benchmark verify --vpa upstream-1-8-1.vpa.json`. Preparation checks the planner decisions, VPA receipt, observations and saved baselines. It sends no model requests.
+
+**Paid opt-in.** After authorizing an aggregate budget and configuring [OpenAI](#inspect-a-plan-with-ai), run `uv run --locked python -m scripts.compare live --budget-usd <approved-amount>`. The ceiling for this version is $0.50 total. Each of 25 eligible proposals receives a single-agent and a multi-agent review with identical input facts. The other 15 remain withheld. Conditional support retains the original candidate for scoring only.
+
+The runner saves each reservation and review under `.local/benchmarks/reviews-v1/`. An interruption between completed reviews can be resumed with the same command and `--resume`. An unresolved reservation stops the run to prevent duplicate charges. After completion use `uv run --locked python -m scripts.compare verify` to check the records and reproduce the report offline. None of these commands deploys a workload or grants approval.
+
+To inspect a completed [development comparison](BENCHMARK.md#live-ai-reviews), run `uv run --locked python -m scripts.benchmark_report` and open the printed HTML file. This offline command checks the archive and review records before rendering all 40 cases. Expand a case to compare its current requests, reference range and decisions. The local records are required.
+
+### Test a longer review window
+
+Use `uv run --locked python -m scripts.history prepare` offline to generate a week of synthetic data for each of the same 25 proposals. The planner and VPA still use their original windows. The [history study](BENCHMARK.md#seven-day-sensitivity-study) changes only the evidence available to reviewers. It compares a single agent, the full workflow and a workflow without the Risk Analyst.
+
+Live reviews require **separate spending approval** and the same [OpenAI settings](#inspect-a-plan-with-ai). The command is `uv run --locked python -m scripts.history live --budget-usd <approved-amount>` with a $0.50 batch ceiling. The 75 slots have their own ledger in `.local/benchmarks/history-reviews-v1/`. Use `--resume` only within the original authorization. The runner refuses to resend an unresolved reservation.
+
+If collection stops with one pending slot, first confirm that the process has exited and inspect the ledger. To permanently count that slot as unavailable, run `uv run --locked python -m scripts.history abandon --slot <number> --original <preparation-id>` offline. This requires an intact prefix and matching evidence. It reserves the full slot budget and sends no request. A later resume skips that slot.
+
+After collection, `uv run --locked python -m scripts.history verify` replays the study offline. With both local review ledgers present, run `uv run --locked python -m scripts.history_report` and open the printed file to compare votes, blockers and resource peaks for each proposal.
+
+### Reproduce the policy and held-out comparisons
+
+The [held-out evaluation](BENCHMARK.md#held-out-evaluation) covers 20 new synthetic scenarios. The original development studies retain their earlier response formats for replay. The held-out comparison and new interactive reviews use the constrained format described below.
+
+With the pinned OPA executable and the original seven-day receipts, run `uv run --locked python -m scripts.policy_comparison` locally. Add `--verify` to check an existing archive. There is no live policy switch. The offline comparison applies the same full multi-agent vote twice, once with the Rego result and once ignoring it. Separate malformed previews test enforcement.
+
+For a completed evaluation, both commands below are offline. They require the original local VPA capture, frozen inputs and receipts. Open the printed HTML file to compare the six methods by case.
+
+```sh
+uv run --locked python -m scripts.evaluation verify
+uv run --locked python -m scripts.evaluation_report
+```
+
+For an independent reproduction in a fresh workspace, first run the [VPA adapter](#compare-vpa-and-advisory-reviews) and install the [local OPA binary](scripts/policy.py) with `uv run --locked python -m scripts.policy install`. Then run the following once.
+
+```sh
+uv run --locked python -m scripts.evaluation freeze
+uv run --locked python -m scripts.evaluation prepare
+```
+
+Freezing records the generated observations, separate references and code hashes under `.local/benchmarks/invoice-heldout-v1/`. Preparation requires the recorded local Docker image and OPA. It sends no model requests. Each of two adapter runs receives the same 20 isolated windows twice to fill the fixed 40-window batch. Both halves and both runs must agree. Scoring counts each case once.
+
+**Paid opt-in.** Only after separate authorization and [OpenAI setup](#inspect-a-plan-with-ai), run `uv run --locked python -m scripts.evaluation live --budget-usd <approved-amount>`. The total ceiling is $0.35. Each eligible proposal receives three distinct reviews. A provider interruption stops collection and leaves the full review allowance reserved. After inspecting the records, `--resume` within the same authorization skips completed or retired slots. An orphaned reservation blocks continuation. Reproduction on this known split cannot supply another independent held-out test.
+
 ## Inspect a plan with AI
 
 Start with a saved local planning scan. For the same comparison the dashboard selects, run
@@ -48,6 +112,8 @@ uv run --locked python -m scripts.agents --comparison latest --variant multi --l
 ```
 
 The three roles assess resource headroom, identify risks and review the proposed tradeoff. Use `--variant single` for one combined assessment. Each invocation has its own limits. Both variants see the same measured facts, with no later trial results. Generated conclusions must cite those facts. An abstention stops before the model. An unavailable model leaves the original decision intact.
+
+New live reviews use a [structured response contract](apps/api/src/cloudshift/consistent.py). A single agent with blockers can only oppose the proposal or report insufficient evidence. The multi-agent reviewer gets the same restriction whenever the Risk Analyst lists blockers. Both paths validate the result again before display. Conditional support has no deployment authority.
 
 Reports stay in `.local/analysis/`. Restart the dashboard to see matching reviews under **Activity**. Select a citation to inspect the measurement. Expand a generation to see timing, token counts and digests. Cost estimates use the model rate card and are separate from workload allocations. A timeout may leave a reserved amount with unknown actual usage.
 

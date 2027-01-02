@@ -8,7 +8,8 @@ from uuid import UUID
 import httpx2
 from pydantic import ValidationError
 
-from cloudshift.agent_provider import AgentSettings, Session, TraceSettings
+from cloudshift import consistent
+from cloudshift.agent_provider import AgentSettings, TraceSettings
 from cloudshift.agents import Report, Variant, export_trace, investigate, sequence
 from cloudshift.planner import Review
 
@@ -82,7 +83,7 @@ def run(plan: Review, variant: Variant, *, live: bool, trace: bool) -> Report:
     settings = AgentSettings()
     destination = TraceSettings() if trace else None
     with httpx2.Client(trust_env=False) as api:
-        report = investigate(plan, variant, Session(settings, api))
+        report: Report = consistent.investigate(plan, variant, consistent.Session(settings, api))
     if destination:
         with httpx2.Client(trust_env=False) as writer:
             report = export_trace(report, destination, writer)

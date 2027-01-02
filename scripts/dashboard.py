@@ -10,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from scripts import experiment
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from cloudshift import agent_evidence, agents
+from cloudshift import agent_evidence, agents, consistent
 from cloudshift.dashboard import Archive, Audit, Report, project, rejection, trace
 from cloudshift.inventory import digest
 from cloudshift.planner import Review
@@ -31,10 +31,9 @@ def analyses(plan: Review) -> list[agents.AnalysisView]:
         try:
             if path.is_symlink() or not path.is_file() or path.stat().st_size > 128_000:
                 continue
-            saved = agents.Report.model_validate_json(path.read_bytes())
+            saved, view = consistent.read(path.read_bytes(), plan)
             if path.name != f"{saved.run_id}.analysis.json":
                 continue
-            view = agents.linked(saved, plan)
             if view.variant not in latest or view.at > latest[view.variant].at:
                 latest[view.variant] = view
         except (OSError, ValueError, ArithmeticError, RuntimeError):

@@ -52,7 +52,8 @@ def config(**changes: object) -> AgentSettings:
 
 
 class MockAPI:
-    def __init__(self, fault: str = "") -> None:
+    def __init__(self, fault: str = "", *, allow_without_risk: bool = False) -> None:
+        self.allow_without_risk = allow_without_risk
         self.fault = fault
         self.counts: list[dict[str, Any]] = []
         self.calls: list[dict[str, Any]] = []
@@ -78,7 +79,10 @@ class MockAPI:
         role = body["text"]["format"]["name"].removeprefix("cloudshift_")
         data = json.loads(body["input"])
         if role == "review":
-            assert set(data["preceding_assessments"]) == {"evidence", "risk"}
+            prior = set(data["preceding_assessments"])
+            assert prior == {"evidence", "risk"} or (
+                self.allow_without_risk and prior == {"evidence"}
+            )
         else:
             assert not data["preceding_assessments"]
         all_roles: dict[str, dict[str, Any]] = {
@@ -107,6 +111,9 @@ class MockAPI:
             all_roles["review"]["proposal_ref"] = "different"
         if self.fault == "blocker":
             all_roles["risk"]["blockers"] = ["load"]
+        if self.fault == "withhold":
+            all_roles["risk"]["blockers"] = ["load"]
+            all_roles["review"]["support"] = "insufficient"
         if self.fault == "citation":
             all_roles["evidence"]["evidence_refs"] = ["fabricated"]
         if self.fault == "focus":
@@ -114,10 +121,20 @@ class MockAPI:
         if self.fault == "patch":
             all_roles["evidence"]["patch"] = "sensitive-response"
         reply = json.dumps(all_roles if role == "single" else all_roles[role])
+        if role == "single" and "decision" in body["text"]["format"]["schema"]["properties"]:
+            risk = all_roles["risk"]
+            field = "blocking_risk" if risk["blockers"] else "clear_risk"
+            reply = json.dumps(
+                {
+                    "evidence": all_roles["evidence"],
+                    "decision": {field: risk, "review": all_roles["review"]},
+                }
+            )
         if self.fault == "retry" and len(self.calls) == 1:
             reply = "malformed"
         if self.fault == "duplicate":
-            reply = '{"confidence":1,' + reply[1:]
+            first_key = next(iter(json.loads(reply)))
+            reply = "{" + json.dumps(first_key) + ":null," + reply[1:]
         return httpx2.Response(
             200,
             json={
